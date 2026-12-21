@@ -1,0 +1,89 @@
+import { database } from "./sqlite.js";
+import { api } from "./api.js";
+import { createServer } from "node:http";
+import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
+import { randomInt } from "node:crypto";
+import { join } from "node:path";
+import { homedir } from "node:os";
+const dir = process.env.JINNAH_LOCAL || join(homedir(), ".jinnah-sandbox");
+mkdirSync(dir, { recursive: true });
+const pin = () => String(randomInt(100000, 1000000));
+const localKey = join(dir, "preview.key");
+if (!existsSync(localKey))
+  writeFileSync(localKey, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
+const env = {
+  DB: database(join(dir, "preview.sqlite")),
+  PEPPER: readFileSync(localKey, "utf8"),
+  ADMIN_PIN: pin(),
+  ACCOUNTANT_PIN: pin(),
+};
+env.DB.raw.exec("DELETE FROM sessions; DELETE FROM throttle;");
+const host = "127.0.0.1:" + (process.env.PORT || 8791);
+const types = {
+  "/": "text/html",
+  "/app.js": "text/javascript",
+  "/model.js": "text/javascript",
+  "/style.css": "text/css",
+};
+createServer(async (req, res) => {
+  try {
+    if (req.headers.host !== host) {
+      res.writeHead(403).end();
+      return;
+    }
+    const url = new URL(req.url, "http://" + host);
+    if (url.origin !== "http://" + host) throw Error();
+    if (url.pathname.startsWith("/api/")) {
+      let body = "";
+      for await (const chunk of req) {
+        body += chunk;
+        if (body.length > 8192) throw Error();
+      }
+      const out = await api(
+        new Request(url, {
+          headers: req.headers,
+          method: req.method,
+          body: body || undefined,
+        }),
+        env,
+        null,
+      );
+      res.writeHead(out.status, Object.fromEntries(out.headers));
+      res.end(await out.text());
+      return;
+    }
+    if (!Object.hasOwn(types, url.pathname)) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": types[url.pathname] + "; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy":
+        "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    });
+    res.end(
+      readFileSync(
+        new URL(
+          "./public" + (url.pathname === "/" ? "/index.html" : url.pathname),
+          import.meta.url,
+        ),
+      ),
+    );
+  } catch {
+    res.writeHead(400).end();
+  }
+}).listen(Number(host.split(":")[1]), "127.0.0.1", () =>
+  console.log(
+    "LOCAL PREVIEW ONLY http://" +
+      host +
+      "  Admin " +
+      env.ADMIN_PIN +
+      "  Accountant " +
+      (env.DB.raw
+        .prepare("SELECT 1 FROM records WHERE id='access-accountant'")
+        .get()
+        ? "Use the PIN set by Admin or reset in Access & rules"
+        : env.ACCOUNTANT_PIN),
+  ),
+);
