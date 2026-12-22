@@ -21,8 +21,10 @@ env.DB.raw.exec("DELETE FROM sessions; DELETE FROM throttle;");
 const host = "127.0.0.1:" + (process.env.PORT || 8791);
 const types = {
   "/": "text/html",
+  "/desk.js": "text/javascript",
   "/app.js": "text/javascript",
   "/model.js": "text/javascript",
+  "/logo.svg": "image/svg+xml",
   "/style.css": "text/css",
 };
 createServer(async (req, res) => {
@@ -37,7 +39,7 @@ createServer(async (req, res) => {
       let body = "";
       for await (const chunk of req) {
         body += chunk;
-        if (body.length > 8192) throw Error();
+        if (body.length > 131072) throw Error();
       }
       const out = await api(
         new Request(url, {

@@ -4,11 +4,14 @@
 
 Use Node 24. Double-click **Start Preview.cmd**, then visit http://127.0.0.1:8791 and use a temporary PIN printed in the console. Closing the console stops the server. Use sample data only. The preview uses local SQLite under your Windows profile in `.jinnah-sandbox`. The login identity check through Cloudflare Access is only part of the deployed Worker. Admin generates a fresh preview PIN on restart. If you changed the accountant account, reset its PIN in Access & rules.
 
-1. Open Admissions → New admission. Choose a permanent unique roll number, course and batch. Record the admission fee **charged**. It starts unpaid.
-2. Open the ledger and collect the admission fee in full or part. Add tuition as a separate fee plan. For three payments across nine months use 3 installments and 3 months between payments. Collections pay oldest installments first. Print challans separately from payment receipts.
-3. Add board, exam, verification or supplementary fees from the same ledger. For a supply attempt enter the subject and attempt in the reference. Record verification and card statuses in course tabs. Edit enrolment to Passed to see alumni clearance.
-4. Record staff salaries and actual expenses. Monthly categories are templates. Confirm each actual monthly payment once. The first due date controls the aging of charges. Monetary amounts are whole PKR. Net cash flow measures recorded receipts less paid payroll and expenses.
-5. Admin can inspect the journal and previous values, restore voided records, review sign-ins, change locks and disable accountant access. A correction revises the original receipt under its existing number. A void removes it from active totals and preserves the journal. Use the loaded-history download for audit review. It contains confidential data.
+After an update, close the old preview window before starting it again. Use the new six-digit Admin PIN shown in the preview window. Restarting keeps saved records and ends existing sessions.
+
+1. Admin can set **Course fee defaults** for new students. In **Admissions**, use **New admission** for a new student or **Existing student** for someone already enrolled. Enter the original start date, batch, unique roll number and agreed fee amounts. Choose the number of installments.
+2. For an existing intake, choose **Import a batch**. Paste Excel rows or select a CSV using the displayed columns. Review up to 100 first-year students per import. Enter amounts already received separately for each fee. These opening credits reduce outstanding installments oldest first and stay out of today's cash collection. Use zero for unpaid fees. Never re-enter opening credits as receipts.
+3. If individual historical receipts or gaps in the paid months matter, omit those amounts from opening credit. Use **Collect fee** for each receipt with the original date, payment method and installment. Check the month list in the student ledger. Automatic allocation starts with the earliest outstanding installment. Partial means some of the charge remains due, regardless of who collected it.
+4. Add board, exam, verification or supplementary charges from the ledger. Record verification and card statuses in course tabs. Print challans separately from payment receipts.
+5. In **Expenses & payroll**, choose whether an edit applies to the selected month, future defaults, or both. Changing the future default leaves existing payments intact. Confirm actual payments and their Cash or Bank method. Use **Daily closing** to compare counted cash with the expected balance. Amounts are whole PKR.
+6. Admin can inspect the journal and previous values, restore voided records, review sign-ins, change locks and disable accountant access. A correction revises the original receipt under its existing number. A void removes it from active totals and preserves the journal. Keep audit downloads confidential.
 
 ## Before using real records
 

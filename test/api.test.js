@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { api, monthly } from "../api.js";
 import { database } from "../sqlite.js";
-import { books, day, advance, summary } from "../public/model.js";
+import { categoryRate, books, day, advance, summary } from "../public/model.js";
 function fixture() {
   const env = {
     DB: database(),
@@ -223,4 +223,130 @@ test("Installments preserve rupees, no duplicate tuition, diploma clearance, pay
   await monthly(env, future, mail);
   await monthly(env, future, mail);
   assert.equal(count, 1);
+});
+
+test("Batch admissions are atomic and opening credit stays outside cash flow", async () => {
+  const { send, login, request, env } = fixture(),
+    token = await login("accountant");
+  const s = {
+    ...student,
+    opening: 2000,
+    tuition: 14000,
+    discount: 2000,
+    count: 3,
+    tuitionPaid: 5000,
+    board: 500,
+    exam: 100,
+  };
+  const enroll = (...students) => send(token, 0, { students }, "enroll");
+  assert.equal((await enroll(s, s)).code, 409);
+  assert.equal(
+    (await enroll(s, { ...s, roll: "X", tuitionPaid: 15000 })).code,
+    400,
+  );
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM journal").get().n, 0);
+  assert.equal((await enroll(s, { ...s, roll: "other" })).code, 200);
+  const state = await request("state", null, token),
+    book = books(state.rows);
+  assert.equal(state.version, 8);
+  assert.equal(book.students.length, 2);
+  assert.equal(
+    book.bills.find((b) => b.head === "Tuition").schedule[1].left,
+    3000,
+  );
+  assert.equal(summary(book).received, 0);
+  assert.equal(book.bills[0].left, 3000);
+  assert.equal((await enroll({ ...s, roll: "third" })).code, 409);
+  assert.equal(
+    (
+      await send(token, 8, {
+        kind: "tariff",
+        course: "LHV",
+        admission: 1,
+        tuition: 0,
+        board: 0,
+        exam: 0,
+      })
+    ).code,
+    403,
+  );
+});
+test("Selected months stay paid across reload, cancellation and restoration", async () => {
+  const { send, login, request } = fixture(),
+    t = await login();
+  const s = (
+    await send(t, 0, { ...student, admission: 12000, admissionCount: 3 })
+  ).item;
+  const pay = {
+    kind: "payment",
+    date: day(),
+    method: "Cash",
+    amount: 4000,
+    bill: s.id,
+    target: "2025-03-01",
+  };
+  const payment = (await send(t, 1, pay)).item;
+  const paid = async () =>
+    books((await request("state", null, t)).rows).bills[0].schedule.map(
+      (x) => x.paid,
+    );
+  assert.deepEqual(await paid(), [0, 0, 4000]);
+  assert.equal((await send(t, 2, pay)).code, 400);
+  assert.equal(
+    (await send(t, 2, { ...pay, target: "auto", amount: 5000 })).code,
+    200,
+  );
+  assert.deepEqual(await paid(), [4000, 1000, 4000]);
+  assert.equal((await send(t, 3, {}, "void", payment.id)).code, 200);
+  assert.deepEqual(await paid(), [4000, 1000, 0]);
+  assert.equal((await send(t, 4, {}, "restore", payment.id)).code, 200);
+  assert.deepEqual(await paid(), [4000, 1000, 4000]);
+  assert.equal(
+    (await send(t, 5, { ...s, date: "2025-02-01" }, "edit", s.id)).code,
+    400,
+  );
+});
+test("Bill edit scopes, audit and cash closing use actual payments", async () => {
+  const { send, login, request } = fixture(),
+    t = await login();
+  const cat = (
+    await send(t, 0, { kind: "category", name: "Electricity", amount: 50000 })
+  ).item;
+  const expense = (
+    await send(t, 1, {
+      kind: "expense",
+      category: cat.id,
+      name: cat.name,
+      date: "2025-01-02",
+      method: "Cash",
+      amount: 50000,
+    })
+  ).item;
+  const edit = (version, amount, scope) =>
+    send(t, version, { scope, amount, month: "2025-01" }, "bill", cat.id);
+  assert.equal((await edit(2, 5000, "month")).code, 200);
+  const state = async () => (await request("state", null, t)).rows;
+  const get = async (id) => (await state()).find((x) => x.id === id);
+  assert.equal((await get(expense.id)).amount, 5000);
+  assert.equal(categoryRate(await get(cat.id), "2025-02"), 50000);
+  assert.equal((await edit(3, 6000, "future")).code, 200);
+  assert.equal(categoryRate(await get(cat.id), "2025-02"), 6000);
+  assert.equal((await get(expense.id)).amount, 5000);
+  assert.equal((await edit(4, 4000, "both")).code, 200);
+  assert.equal(categoryRate(await get(cat.id), "2025-01"), 4000);
+  assert.equal(categoryRate(await get(cat.id), "2025-02"), 4000);
+  assert.equal(categoryRate(await get(cat.id), "2024-12"), 50000);
+  assert.equal((await get(expense.id)).amount, 4000);
+  const log = (await request("audit", null, t)).events;
+  assert.equal(log[0].seq, 6);
+  assert.equal(log[1].prior.amount, 5000);
+  const close = {
+    kind: "closing",
+    date: "2025-01-02",
+    opening: 10000,
+    counted: 6000,
+  };
+  assert.equal((await send(t, 6, { ...close, counted: 4500 })).code, 400);
+  assert.equal((await send(t, 6, close)).item.expected, 6000);
+  assert.equal((await send(t, 7, close)).code, 409);
 });

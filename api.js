@@ -1,4 +1,4 @@
-import { check, change, roleInfo } from "./rules.js";
+import { check, changes, roleInfo } from "./rules.js";
 import {
   books,
   summary,
@@ -53,9 +53,13 @@ export async function api(req, env, identity) {
         "Untrusted origin",
         403,
       );
-    check(Number(req.headers.get("content-length") || 0) < 8192);
+    const maxBody = path === "change" ? 131072 : 8192;
+    check(
+      Number(req.headers.get("content-length") || 0) <= maxBody,
+      "Request too large",
+    );
     const raw = post ? await req.text() : "{}";
-    check(raw.length <= 8192);
+    check(raw.length <= maxBody, "Request too large");
     const body = JSON.parse(raw),
       now = Date.now(),
       at = new Date(now).toISOString();
@@ -235,6 +239,7 @@ export async function api(req, env, identity) {
         rows,
         removed,
         expiry: session.expiry,
+        deskVersion: 2,
         remaining: session.expiry - now,
       });
     }
@@ -276,7 +281,12 @@ export async function api(req, env, identity) {
       typeof body.id === "string"
         ? parse(await first("SELECT data FROM records WHERE id=?", body.id))
         : null;
-    const payment = body.action === "add" ? body.data : existing;
+    const payment =
+      body.action === "add"
+        ? body.data
+        : ["edit", "void", "restore"].includes(body.action)
+          ? existing
+          : null;
     let rows;
     if (payment?.kind === "payment" && typeof payment.bill === "string") {
       const target = parse(
@@ -301,7 +311,8 @@ export async function api(req, env, identity) {
       "Session revoked",
       401,
     );
-    const { prior, x, reason } = change(rows, role, body, at);
+    const entries = changes(rows, role, body, at);
+    const { x, prior } = entries[0];
     const statements = [];
     if (x.kind === "access") {
       const pin = body.data.pin;
@@ -325,24 +336,30 @@ export async function api(req, env, identity) {
         ),
       );
     }
+    // One conditional statement covers the entire submission, including linked records.
+    const payload = entries.map(({ prior, x, reason, action }, i) => ({
+      nonce: i ? body.nonce + ":" + i : body.nonce,
+      action,
+      reason,
+      item: x.id,
+      prior: prior ? JSON.stringify(prior) : null,
+      current: JSON.stringify(x),
+    }));
     statements.push(
       q(
-        "INSERT INTO journal(nonce,at,actor,action,reason,item,prior,current) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT coalesce(max(seq),0) FROM journal)=? AND NOT EXISTS (SELECT 1 FROM journal WHERE nonce=?) RETURNING seq",
-        body.nonce,
+        "INSERT INTO journal(nonce,at,actor,action,reason,item,prior,current) " +
+          "SELECT value->>'$.nonce',?,?,value->>'$.action',value->>'$.reason',value->>'$.item',value->>'$.prior',value->>'$.current' FROM json_each(?) " +
+          "WHERE (SELECT coalesce(max(seq),0) FROM journal)=? AND NOT EXISTS (SELECT 1 FROM journal WHERE nonce=?) ORDER BY key RETURNING seq",
         at,
         role,
-        body.action,
-        reason,
-        x.id,
-        prior ? JSON.stringify(prior) : null,
-        JSON.stringify(x),
+        JSON.stringify(payload),
         version,
         body.nonce,
       ),
     );
     const out = await db.batch(statements);
     check(
-      out.at(-1).results.length,
+      out.at(-1).results.length === entries.length,
       "Entry already submitted or balance changed. Check the ledger.",
       409,
     );

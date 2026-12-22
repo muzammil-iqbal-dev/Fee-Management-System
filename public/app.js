@@ -1,10 +1,17 @@
+import * as desk from "./desk.js";
+const { ic, fmt, line } = desk;
 import {
   books,
+  deskTotals,
+  categoryRate,
   summary,
   active,
   sum,
   day,
   due,
+  feeStatus,
+  installmentStatus,
+  paymentPreview,
   money,
   advance,
   courses,
@@ -39,23 +46,50 @@ const paths = {
 };
 const icon = (k, size = 17) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="${paths[k]}"/></svg>`;
-const brand = `<div class="brand"><span class="logo">${icon("cross", 23)}</span><div><strong>Jinnah Institute</strong><small>Medical Sciences · Sheikhupura</small></div></div>`;
+
 const btn = (a, s, c = "", id = "") =>
   `<button type="button" class="${c}" data-a="${a}" data-id="${e(id)}">${s}</button>`;
 const badge = (s, c = "") => `<span class="badge ${c}">${e(s)}</span>`;
-const status = (b) =>
-  b.left === 0
-    ? badge("Paid", "good")
-    : b.paid
-      ? badge("Partial", "warn")
-      : badge("Unpaid", "bad");
+const monthFormat = new Intl.DateTimeFormat("en", {
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
+const monthName = (date) => monthFormat.format(new Date(date));
+const statusBadge = (label) =>
+  badge(
+    label,
+    {
+      "Up to Date": "good",
+      "Fully Paid": "good",
+      Paid: "good",
+      Partial: "warn",
+      "Due Today": "warn",
+      Overdue: "bad",
+      Unpaid: "pending",
+    }[label],
+  );
+function progressText(x) {
+  const count = x.schedule.filter((p) => !p.left).length;
+  return count + "/" + x.schedule.length + " installments paid";
+}
+function status(x) {
+  const label = statusBadge(feeStatus(x));
+  if (x.schedule.length === 1) return label;
+  const next = x.schedule.find((p) => p.left);
+  return (
+    label +
+    btn("challan", progressText(x) + " ›", "month-link", x.id) +
+    (next ? "<small>Next unpaid · " + monthName(next.date) + "</small>" : "")
+  );
+}
 const card = (label, value, sub = "", c = "") =>
   `<div class="card"><p>${label}</p><b class="${c}">${value}</b><small>${sub}</small></div>`;
 const panel = (title, html, actions = "") =>
   `<section class="panel"><div class="row between wrap"><h2>${title}</h2>${actions}</div>${html}</section>`;
 const table = (cols, data, msg = "No entries yet") =>
   data.length
-    ? `<div class="scroll"><table><thead><tr>${cols.map((x) => "<th>" + x + "</th>").join("")}</tr></thead><tbody>${data.map((row) => "<tr>" + row.map((x) => "<td>" + x + "</td>").join("") + "</tr>").join("")}</tbody></table></div>`
+    ? `<div class="scroll"><table><thead><tr>${cols.map((x) => "<th>" + x + "</th>").join("")}</tr></thead><tbody>${data.map((row) => "<tr>" + row.map((x, i) => '<td data-label="' + e(cols[i]) + '">' + x + "</td>").join("") + "</tr>").join("")}</tbody></table></div>`
     : `<div class="blank">${msg}</div>`;
 const opt = (list, val) =>
   list
@@ -74,18 +108,7 @@ const time = (s) =>
     dateStyle: "medium",
     timeStyle: "short",
   });
-const pages = [
-  "Overview",
-  "Audit trail",
-  "Access & rules",
-  "Admissions",
-  "LHV",
-  "CMW",
-  "Pharmacy",
-  "Supply & alumni",
-  "Challans",
-  "Payroll & expenses",
-];
+
 let role,
   admin,
   page,
@@ -98,6 +121,7 @@ let role,
   range = "Month",
   id = "",
   version = 0,
+  lastSyncDay,
   rows = [],
   b,
   session = false,
@@ -128,7 +152,7 @@ const history = (x) =>
   admin ? btn("history", icon("history") + " History", "", x.id) : "";
 const controls = (x) =>
   btn("edit", "Edit", "", x.id) +
-  btn("void", "Void", "danger", x.id) +
+  btn("void", "Cancel", "danger", x.id) +
   history(x);
 const heading = (title, desc, action = "") =>
   `<header><div><h1>${title}</h1><p>${desc}</p></div>${action}</header>`;
@@ -151,12 +175,16 @@ function exit() {
   version = 0;
   session = false;
   role = "admin";
+  document.body.classList.remove("drawer");
+  pendingFilter = "All";
+  closingDate = day();
   id = "";
   submitter = null;
   sign();
 }
 function sign() {
-  app.innerHTML = `<div class="sign"><div class="login"><section class="intro">${brand}<div><h1>Fees &amp; Accounts<br>Portal</h1><p>Manage student dues, collect fees and review institute accounts in one place.</p></div><small>${icon("lock")} Every financial change is recorded.</small></section><form id="login"><h1>Sign in</h1><p>Choose your account and enter your PIN.</p><div class="tabs">${["admin", "accountant"].map((x) => btn("role", x === "admin" ? "Admin" : "Accountant", role === x ? "selected" : "", x)).join("")}</div><label>Username<input value="${role}" readonly autocomplete="username"></label><label>6-digit PIN<input type="password" name="pin" required inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="current-password"></label><div class="error" role="alert"></div><button class="primary">${icon("lock")} Sign in securely</button><small>${location.hostname === "127.0.0.1" ? "Local preview · Use the PIN in your terminal. Sample data only." : "Use your verified institute email to access this portal."}</small></form></div></div>`;
+  app.innerHTML = desk.signScreen(role, location.hostname === "127.0.0.1");
+  desk.bindPin();
 }
 async function api(path, data) {
   const r = await fetch(
@@ -184,7 +212,15 @@ async function sync(force = false) {
     exit();
     return;
   }
-  if (!force && state.version === version && session) return;
+  const currentDay = day();
+  if (
+    !force &&
+    state.version === version &&
+    session &&
+    currentDay === lastSyncDay
+  )
+    return;
+  lastSyncDay = currentDay;
   if (!session) {
     role = state.role;
     admin = role === "admin";
@@ -193,7 +229,7 @@ async function sync(force = false) {
       exit();
       flash("Session expired. Sign in again.");
     }, state.remaining);
-    page = admin ? 0 : 3;
+    page = 0;
     tab = 0;
     course = batch = yr = search = "";
     month = day().slice(0, 7);
@@ -222,6 +258,13 @@ function modal(title, html, fn = null, label = "Save") {
   rev = version;
   submitter = fn;
   dlg.innerHTML = `<header><h2>${e(title)}</h2>${btn("close", "×", "sm")}</header>${fn ? '<form id="editor">' : ""}${html}<div role="alert" class="error"></div>${fn ? '<div class="actions">' + btn("close", "Cancel") + '<button class="primary">' + label + "</button></div></form>" : ""}`;
+  dlg.classList.toggle(
+    "wide",
+    !!dlg.querySelector(
+      ".month-grid, .fees-list, .importList, #admissionTotal",
+    ),
+  );
+  dlg.scrollTop = 0;
   if (!dlg.open) dlg.showModal();
 }
 async function save(action, id, data, reason) {
@@ -242,61 +285,90 @@ async function save(action, id, data, reason) {
   await sync(true);
   flash("Saved to the ledger");
   if (item.kind === "payment" && !item.void) receipt(item);
-  else if (item.kind === "student" && !item.void) ledger(item.id);
+  else if (
+    item.kind === "student" &&
+    !item.void &&
+    !(action === "enroll" && data.students.length > 1)
+  )
+    ledger(item.id);
 }
 function windowSelect(k) {
   id = k;
 }
+
+let period = 7,
+  pendingFilter = "All",
+  closingDate = day();
 function render() {
-  const icons = [
-    "home",
-    "history",
-    "lock",
-    "person",
-    "cross",
-    "cross",
-    "cross",
-    "cap",
-    "bill",
-    "pay",
+  if (!session) return;
+  const statsPage = () =>
+    heading(
+      page === 10 ? "Students" : "Pending fees",
+      page === 10
+        ? "Find a student, check balances or collect a fee."
+        : "Outstanding installments due today or earlier.",
+      page === 10
+        ? btn("addStudent", ic("user") + " New admission", "primary")
+        : "",
+    ) +
+    filters() +
+    (page === 11
+      ? '<div class="toolbar">' +
+        desk.seg(
+          "pendingFilter",
+          ["All", "Due today", "Overdue", "7+ days", "30+ days"],
+          pendingFilter,
+        ) +
+        "</div>"
+      : "") +
+    '<div class="panel">' +
+    desk.studentRows(
+      b,
+      (s) => find(s, course) && (!yr || s.year === yr),
+      pendingFilter,
+      page === 11,
+    ) +
+    "</div>";
+  const views = [
+    () => desk.home(b, admin, period),
+    trail,
+    () => settings() + tariffPanel(),
+    admissions,
+    program,
+    program,
+    program,
+    supply,
+    challans,
+    accounts,
+    statsPage,
+    statsPage,
+    () => desk.cashPage(b, closingDate, admin),
+    overview,
   ];
-  const nav = pages
-    .map((p, i) =>
-      !admin && i < 3
-        ? ""
-        : (i === 0
-            ? '<div class="cap">Admin controls</div>'
-            : i === 3
-              ? '<div class="cap">College ledgers</div>'
-              : "") +
-          btn(
-            "page",
-            icon(icons[i]) +
-              p +
-              (i >= 4 && i <= 6 ? '<i class="dot d' + (i - 4) + '"></i>' : ""),
-            i === page ? "current" : "",
-            i,
-          ),
-    )
-    .join("");
-  const content =
-    page === 0
-      ? overview()
-      : page === 1
-        ? trail()
-        : page === 2
-          ? settings()
-          : page === 3
-            ? admissions()
-            : page <= 6
-              ? program()
-              : page === 7
-                ? supply()
-                : page === 8
-                  ? challans()
-                  : accounts();
-  app.innerHTML = `<nav>${brand}${nav}<div class="identity"><div><strong>${role}</strong><small>${admin ? "Institute owner" : "Accounts office"}</small></div>${btn("logout", icon("out") + " Exit", "sm")}</div><small><i class="dot"></i> Audit trail active</small></nav><main>${content}<footer><span>Jinnah Institute of Medical Sciences · PKR · Pakistan time</span>${btn("refresh", "Refresh", "sm")}</footer></main>`;
+  if (!admin && [1, 2, 13].includes(page)) page = 0;
+  app.innerHTML = desk.layout(page, admin, b, views[page]());
+  if (page === 0) desk.drawChart(b, period);
+  if (page === 12) closingAmounts();
 }
+window.addEventListener("resize", () => {
+  if (session && page === 0) desk.drawChart(b, period);
+});
+document.addEventListener("keydown", (ev) => {
+  if (!session || dlg.open) return;
+  if (ev.key === "Escape") {
+    $("#matches").innerHTML = "";
+    document.body.classList.remove("drawer");
+  }
+  if (ev.key === "/" && !ev.target.matches("input,textarea,select")) {
+    ev.preventDefault();
+    $("#q").focus();
+  }
+  if (ev.key === "Enter" && ev.target.id === "q") {
+    ev.preventDefault();
+    $("#matches button")?.click();
+  }
+});
+
 const delta = (m, n) => advance(m + "-01", n).slice(0, 7);
 function overview() {
   const months = Array.from({ length: 6 }, (_, i) => delta(month, i - 5));
@@ -354,10 +426,11 @@ function overview() {
     .slice(0, 6);
   return (
     heading(
-      "Cash flow & overview",
+      "Reports",
       "Collections, dues and institute spending",
-      btn("audit", "Review audit trail", "lite"),
+      btn("csv", ic("download", 16) + " Export transactions", "primary"),
     ) +
+    `<div class="quickbar"><span>Quick actions:</span>${btn("addStudent", icon("plus") + " New admission", "primary sm")}${btn("page", "Admissions", "lite sm", 3)}${btn("page", "Challans", "lite sm", 8)}${btn("page", "Payroll & Expenses", "lite sm", 9)}</div>` +
     `<div class="tools">${filter("range", ["Month", "Last 6 months", "All dates"], range)}<input aria-label="Month" type="month" data-filter="month" value="${month}">${batchFilter()}</div>` +
     '<div class="grid">' +
     card(
@@ -446,9 +519,9 @@ const filters = (all = true) =>
   ) +
   searchBox() +
   "</div>";
-const studentBtn = (s) => btn("ledger", "Open ledger", "lite", s.id);
+const studentBtn = (s) => btn("ledger", "Fees & Ledger", "lite", s.id);
 const chargeBtn = (x) =>
-  (x.left ? btn("pay", "Collect", "primary", x.id) : "") +
+  (x.left ? btn("pay", "Collect Fee", "primary", x.id) : "") +
   btn("challan", "Challan", "", x.id);
 function admissions() {
   const list = b.bills.filter(
@@ -461,6 +534,11 @@ function admissions() {
       "Registration, admission fees and student balances",
       btn("addStudent", icon("plus") + " New admission", "primary"),
     ) +
+    `<div class="quickbar"><span>Quick shortcuts:</span>${btn("page", "Challans", "lite sm", 8)}${btn("page", "Exams & Alumni", "lite sm", 7)}${btn("page", "Payroll & Expenses", "lite sm", 9)}</div>` +
+    '<div class="tools">' +
+    btn("existing", ic("log") + " Existing student", "line") +
+    btn("import", ic("upload") + " Import a batch", "line") +
+    "</div>" +
     filters() +
     '<div class="grid">' +
     card("Admissions", list.length) +
@@ -473,25 +551,31 @@ function admissions() {
     "</div>" +
     panel(
       "Student register",
-      table(
-        [
-          "Student",
-          "Father",
-          "Admission fee",
-          "Status",
-          "Received by / updated",
-          "Actions",
-        ],
-        list.map((x) => [
-          name(x.person),
-          e(x.person.father),
-          money(x.amount),
-          status(x),
-          stamp(b.payments.filter((p) => p.bill === x.id).at(-1) || x),
-          studentBtn(x.person) + chargeBtn(x),
-        ]),
-        "Use New admission to register a student, or check your filters.",
-      ),
+      '<div class="admission-list">' +
+        table(
+          [
+            "Student",
+            "Admission fee",
+            "Status / Months",
+            "Received by / updated",
+            "Actions",
+          ],
+          list.map((x) => [
+            desk.personLink(x.person) +
+              "<small>Father · " +
+              e(x.person.father) +
+              "</small>",
+            money(x.amount) + "<small>" + money(x.paid) + " paid</small>",
+            status(x),
+            stamp(b.payments.filter((p) => p.bill === x.id).at(-1) || x),
+            '<div class="fee-actions">' +
+              studentBtn(x.person) +
+              chargeBtn(x) +
+              "</div>",
+          ]),
+          "Use New admission to register a student, or check your filters.",
+        ) +
+        "</div>",
     )
   );
 }
@@ -545,7 +629,16 @@ function program() {
                 Number(p.date.slice(5, 7)) === i + 1,
             );
           return parts.length
-            ? status({ left: sum(parts, "left"), paid: sum(parts, "paid") })
+            ? statusBadge(
+                installmentStatus({
+                  left: sum(parts, "left"),
+                  paid: sum(parts, "paid"),
+                  date: parts
+                    .filter((p) => p.left)
+                    .map((p) => p.date)
+                    .sort()[0],
+                }),
+              )
             : "–";
         }),
         studentBtn(s),
@@ -558,19 +651,22 @@ function program() {
         "Annual tuition",
         "Received",
         "Balance",
-        "Installments cleared",
+        "Status / Months",
         "",
       ],
       list.map((s) => {
-        const ts = tuition.filter((x) => x.student === s.id),
-          parts = ts.flatMap((x) => x.schedule);
+        const ts = tuition.filter((x) => x.student === s.id);
         return [
           name(s),
           money(sum(ts)),
           money(sum(ts, "paid")),
           money(sum(ts, "left")),
-          parts.length
-            ? parts.filter((x) => !x.left).length + " / " + parts.length
+          ts.length
+            ? ts
+                .map(
+                  (x) => "<div>Year " + x.year + " · " + status(x) + "</div>",
+                )
+                .join("")
             : "No plan",
           studentBtn(s),
         ];
@@ -708,26 +804,30 @@ function chooseStudent() {
   );
 }
 function schedule(x) {
-  return table(
-    ["#", "Due date", "Amount", "Paid", "Balance", ""],
-    x.schedule.map((a, i) => [
-      i + 1,
-      a.date,
-      money(a.amount),
-      money(a.paid),
-      money(a.left),
-      a.left
-        ? btn("print", "Print challan", "lite", x.id + "|" + i)
-        : status(a),
-    ]),
-  );
+  const today = day();
+  return `<div class="month-summary row wrap">
+      ${statusBadge(feeStatus(x, today))}
+      <strong>${progressText(x)}</strong>
+      <span>${money(x.paid)} paid · ${money(x.left)} left</span>
+    </div>
+    <div class="month-grid">${x.schedule
+      .map((part, i) => {
+        const label = installmentStatus(part, today);
+        return `<article class="month-item" data-state="${label}">
+        <div class="row between"><strong>${monthName(part.date)}</strong>${statusBadge(label)}</div>
+        <small>#${i + 1} · Due ${part.date}</small>
+        <div>${money(part.paid)} paid${part.left ? " · " + money(part.left) + " left" : ""}</div>
+        ${part.left ? btn("pay", "Pay this month", "primary mini", x.id + "|" + part.date) + btn("print", "Print challan", "sm", x.id + "|" + i) : ""}
+      </article>`;
+      })
+      .join("")}</div>`;
 }
 function challans() {
   const chooser = chooseStudent();
   return (
     heading(
       "Challans & installments",
-      "Choose a student, then issue bank, college and student copies.",
+      "Check payments by due month and print challans for outstanding installments.",
     ) +
     panel(
       "Find student",
@@ -756,8 +856,27 @@ function accounts() {
       "Staff payments and operating costs",
       `<input type="month" data-filter="month" value="${month}">`,
     ) +
-    tabs(["Salary sheet", "Expenses"]) +
+    tabs(["Expenses", "Salary sheet"]) +
     (tab === 0
+      ? '<div class="grid">' +
+        card(
+          "Expected bills",
+          money(
+            active(rows, "category").reduce(
+              (n, c) => n + categoryRate(c, month),
+              0,
+            ),
+          ),
+        ) +
+        card("Bills paid", money(sum(expenses.filter((x) => x.category)))) +
+        card(
+          "Total expenses",
+          money(sum(expenses) + sum(salaries.filter((x) => x.paid))),
+          "Includes paid salaries for the month",
+        ) +
+        "</div>"
+      : "") +
+    (tab === 1
       ? panel(
           "Staff salaries",
           table(
@@ -767,6 +886,7 @@ function accounts() {
               "Deduction",
               "Net payable",
               "Status",
+              "Method",
               "Updated by",
               "",
             ],
@@ -776,6 +896,7 @@ function accounts() {
               money(x.cut),
               money(x.amount),
               x.paid ? badge("Paid", "good") : badge("Pending", "warn"),
+              x.paid ? e(x.method || "Set method") : "—",
               stamp(x),
               controls(x),
             ]),
@@ -785,25 +906,40 @@ function accounts() {
       : panel(
           "Recurring monthly expenses",
           table(
-            ["Category", "Monthly cost", "Actions"],
-            active(rows, "category").map((x) => [
-              e(x.name),
-              money(x.amount),
-              (expenses.some((a) => a.category === x.id)
-                ? badge("Recorded", "good")
-                : btn("expense", "Record paid", "lite", x.id)) + controls(x),
-            ]),
+            ["Expense", "Expected", "Actually paid", "Status", "Actions"],
+            active(rows, "category").map((c) => {
+              const paid = expenses.find((x) => x.category === c.id);
+              return [
+                e(c.name),
+                money(categoryRate(c, month)),
+                paid ? money(paid.amount) : "—",
+                paid
+                  ? badge("Paid", "good")
+                  : badge(
+                      month > day().slice(0, 7) ? "Upcoming" : "Pending",
+                      "warn",
+                    ),
+                (!paid && month <= day().slice(0, 7)
+                  ? btn("expense", "Record paid", "lite", c.id)
+                  : "") +
+                  btn("editBill", "Edit", "line", c.id) +
+                  btn("void", "Cancel", "danger", c.id) +
+                  history(c),
+              ];
+            }),
           ),
+
           btn("category", "Add category", "lite"),
         ) +
         panel(
           "Expense ledger · " + money(sum(expenses)),
           table(
-            ["Expense", "Amount", "Date", "Account", ""],
+            ["Expense", "Amount", "Date", "Method", "Account", ""],
             expenses.map((x) => [
               e(x.name) + "<small>" + e(x.note) + "</small>",
               money(x.amount),
               x.date,
+              e(x.method || "Set method"),
               stamp(x),
               controls(x),
             ]),
@@ -819,19 +955,55 @@ function ledger(k) {
     p = b.payments.filter((x) => bs.some((a) => a.id === x.bill));
   modal(
     s.name + " · " + s.roll,
-    `<p>${e(s.father)} · ${s.course} · ${e(s.batch)} · Year ${s.year} · ${s.status}</p><div class="tools">${controls(s)}</div><div class="grid">${card("Received", money(sum(p)))}${card("Total left", money(sum(bs, "left")))}${card("Due now", money(bs.reduce((n, a) => n + due(a), 0)))}</div>` +
+    `<p>${e(s.father)} · ${e(s.phone)} · ${s.course} · ${e(s.batch)} · Year ${s.year} · ${s.status}</p><div class="tools">${controls(s)}${btn("studentChallans", "Challans", "lite", s.id)}</div><div class="grid">${card("Paid to date", money(sum(bs, "paid")), bs.some((a) => a.opening) ? "Includes opening amounts" : "")}${card("Total left", money(sum(bs, "left")))}${card("Due now", money(bs.reduce((n, a) => n + due(a), 0)))}</div>` +
       panel(
         "Fees",
         table(
-          ["Fee", "Remaining", "Actions"],
+          ["Fee", "Remaining", "Status / Months", "Actions"],
           bs.map((x) => [
-            e(x.head) + " · Y" + x.year + "<small>" + e(x.note) + "</small>",
+            '<div class="fees-list">' +
+              e(x.head) +
+              " · Y" +
+              x.year +
+              "<small>" +
+              e(x.note) +
+              "</small></div>",
             money(x.left),
-            chargeBtn(x) + (x.kind === "plan" ? controls(x) : ""),
+            status(x),
+            '<div class="fee-actions">' +
+              chargeBtn(x) +
+              (x.kind === "plan" ? controls(x) : "") +
+              "</div>",
           ]),
         ),
         btn("addPlan", "Add fee / installments", "primary sm", id),
       ) +
+      bs
+        .filter((a) => a.opening)
+        .map(
+          (a) =>
+            '<div class="note">' +
+            e(a.head) +
+            " · Opening credit " +
+            money(a.opening) +
+            "</div>",
+        )
+        .join("") +
+      bs
+        .filter((a) => a.count > 1)
+        .map(
+          (a) =>
+            '<details class="inlineSchedule"><summary>' +
+            e(a.head) +
+            " · Year " +
+            a.year +
+            " · " +
+            progressText(a) +
+            "</summary>" +
+            schedule(a) +
+            "</details>",
+        )
+        .join("") +
       panel(
         "Payment history",
         table(
@@ -845,6 +1017,11 @@ function ledger(k) {
                 "</small>",
               money(x.amount),
               e(bill(x.bill).head) +
+                "<small>" +
+                e(x.actor) +
+                " · " +
+                e(receiptMonths(x).join(", ")) +
+                "</small>" +
                 "<small>" +
                 e(x.method) +
                 " · " +
@@ -868,11 +1045,15 @@ function paper(s, title, lines, copies) {
     "</div>";
   window.print();
 }
+function receiptMonths(p) {
+  return p.parts?.map((a) => monthName(a.date) + " · " + money(a.paid)) || [];
+}
 function receipt(x) {
   const a = bill(x.bill),
     lines = [
       x.date + " · " + a.head + " · Year " + a.year,
       "Received " + money(x.amount) + " by " + x.method,
+      ...receiptMonths(x),
       "Current balance " + money(a.left),
       "Recorded by " + x.actor,
       x.note,
@@ -887,6 +1068,13 @@ function receipt(x) {
       btn("ledger", "Back to ledger", "", a.student),
   );
 }
+const actionNames = {
+  add: "Added",
+  edit: "Edited",
+  void: "Cancelled",
+  restore: "Restored",
+};
+const actionLabel = (a) => actionNames[a] || a;
 function diff(event) {
   const before = event.prior || {},
     after = event.current;
@@ -895,9 +1083,19 @@ function diff(event) {
       (k) =>
         !["id", "generation", "created", "updated", "actor", "kind"].includes(
           k,
-        ) && before[k] !== after[k],
+        ) &&
+        before[k] !== after[k] &&
+        !(k === "void" && event.action === "add"),
     )
-    .map((k) => [e(k), e(before[k] ?? "—"), e(after[k])]);
+    .map((k) =>
+      k === "void"
+        ? [
+            "status",
+            before[k] === undefined ? "—" : before[k] ? "Cancelled" : "Active",
+            after[k] ? "Cancelled" : "Active",
+          ]
+        : [e(k), e(before[k] ?? "—"), e(after[k])],
+    );
 }
 function labelOf(x) {
   const s = by(x.student || by(x.bill)?.student || x.bill);
@@ -911,7 +1109,7 @@ function auditTable(list) {
     list.map((a) => [
       time(a.at) + "<small>" + a.actor + " · #" + a.seq + "</small>",
       badge(
-        a.action,
+        actionLabel(a.action),
         a.action === "void" ? "bad" : a.action === "edit" ? "warn" : "good",
       ),
       '<div class="viewer">' + e(labelOf(a.current)) + "</div>",
@@ -932,8 +1130,8 @@ function auditTable(list) {
 function trail() {
   return (
     heading(
-      "Audit trail",
-      "Pakistan time · Newest first · All corrections retain the original values",
+      "Activity & Audit",
+      "Pakistan time · Newest first · Cancelled entries stay recorded here",
       btn("export", "Download loaded history", "lite"),
     ) +
     tabs(["Financial & record activity", "Logins & printing"]) +
@@ -943,11 +1141,11 @@ function trail() {
         e(search) +
         '">' +
         badge(
-          audit.filter((x) => x.action === "edit").length + " edits",
+          audit.filter((x) => x.action === "edit").length + " edited",
           "warn",
         ) +
         badge(
-          audit.filter((x) => x.action === "void").length + " voids",
+          audit.filter((x) => x.action === "void").length + " cancelled",
           "bad",
         ) +
         "<small>Within loaded history</small></div>") +
@@ -969,6 +1167,8 @@ function trail() {
                 z.actor +
                 " " +
                 z.action +
+                " " +
+                actionLabel(z.action) +
                 " " +
                 z.reason +
                 " " +
@@ -992,9 +1192,9 @@ function trail() {
   );
 }
 const rules = {
-  lock: "Lock accountant edits and voids after 24 hours",
+  lock: "Lock accountant edits and cancellations after 24 hours",
   reason: "Require a reason for edits",
-  allowVoid: "Allow accountant to void records (history retained)",
+  allowVoid: "Allow accountant to cancel entries (history is always kept)",
   payrollLock: "Only Admin may change existing salary records",
 };
 function settings() {
@@ -1071,10 +1271,15 @@ function editor(kind, x = {}, opts = {}) {
     title = "",
     extra = {};
   if (kind === "student") {
-    title = old ? "Edit admission" : "New admission";
+    title = old
+      ? "Edit admission"
+      : opts.existing
+        ? "Add existing student"
+        : "New admission";
     html =
       field("name", "Student name") +
-      field("father", "Father name") +
+      field("father", "Father name", "text", "", true) +
+      field("phone", "Contact number", "tel", "", true, 'maxlength="32"') +
       field("roll", "Roll number") +
       select("course", "Program", courses, courses[page - 4] || course) +
       field(
@@ -1086,13 +1291,35 @@ function editor(kind, x = {}, opts = {}) {
       year() +
       date("Admission date") +
       field("admission", "Admission fee (PKR)", "number", 0) +
-      select("admissionCount", "Admission payment plan", Array.from({length:36}, (_,i) => [String(i+1), i ? (i+1)+" installments" : "One-time (full fee)"]), "1") +
-      select("admissionInterval", "Payment interval", Array.from({length:12}, (_,i) => [String(i+1), i ? "Every "+(i+1)+" months" : "Monthly"]), "1") +
-      select("status", "Enrolment", ["Active", "Passed", "Withdrawn"]);
+      select(
+        "admissionCount",
+        "Admission payment plan",
+        Array.from({ length: 36 }, (_, i) => [
+          String(i + 1),
+          i ? i + 1 + " installments" : "One-time (full fee)",
+        ]),
+        "1",
+      ) +
+      select(
+        "admissionInterval",
+        "Payment interval",
+        Array.from({ length: 12 }, (_, i) => [
+          String(i + 1),
+          i ? "Every " + (i + 1) + " months" : "Monthly",
+        ]),
+        "1",
+      ) +
+      select("status", "Enrolment", ["Active", "Passed", "Withdrawn"]) +
+      (old
+        ? x.opening
+          ? fieldNumber("opening", "Admission opening credit", x.opening)
+          : ""
+        : admissionFields(opts.existing));
   } else if (kind === "plan") {
     title = old ? "Edit fee schedule" : "Add fee / installments";
     html =
       student() +
+      (x.opening ? fieldNumber("opening", "Opening credit", x.opening) : "") +
       year() +
       select("head", "Fee type", heads, opts.head) +
       note("Reference or subject & attempt") +
@@ -1115,10 +1342,36 @@ function editor(kind, x = {}, opts = {}) {
     title = old ? "Correct receipt " + x.receipt : "Collect fee";
     const a = bill(x.bill || opts.bill);
     extra.bill = a.id;
+    const choices = a.schedule
+      .filter((p) => p.left)
+      .map((p) => [
+        p.date,
+        monthName(p.date) + " · " + money(p.left) + " left",
+      ]);
+    const next = a.schedule.find(
+      (p) =>
+        p.left &&
+        (!opts.target || opts.target === "auto" || p.date === opts.target),
+    );
     html =
       `<div class="full">${name(a.person)}<div class="hint">${e(a.head)} · Balance available ${money(a.left + (x.amount || 0))}</div></div>` +
-      amount(a.schedule.find((p) => p.left)?.left) +
+      (!old && a.count > 1
+        ? '<label class="full">Payment for<select name="target">' +
+          opt(
+            [
+              ["auto", "Next / custom amount · oldest first"],
+              ["full", "Full balance"],
+              ...choices,
+            ],
+            opts.target || "auto",
+          ) +
+          "</select></label>"
+        : "") +
+      amount(next?.left) +
       date("Payment date") +
+      (!old
+        ? '<div id="allocation" class="full" aria-live="polite"></div>'
+        : "") +
       select("method", "Received by", ["Cash", "Bank"]) +
       note();
   } else if (kind === "salary") {
@@ -1130,6 +1383,12 @@ function editor(kind, x = {}, opts = {}) {
       date("Payment / entry date") +
       field("base", "Base salary", "number") +
       field("cut", "Deduction", "number", 0) +
+      select(
+        "method",
+        "Paid by",
+        ["Cash", "Bank"],
+        old && !x.method ? "" : "Cash",
+      ) +
       checkBox("paid", "Salary paid", x.paid);
   } else if (kind === "category" || kind === "expense") {
     title = kind === "expense" ? "Record expense" : "Monthly expense category";
@@ -1137,8 +1396,17 @@ function editor(kind, x = {}, opts = {}) {
     extra.category = c?.id || "";
     html =
       field("name", "Name", "text", c?.name) +
-      amount(c?.amount) +
-      (kind === "expense" ? date() + note("Description") : "");
+      amount(c ? categoryRate(c, month) : undefined) +
+      (kind === "expense"
+        ? field(
+            "date",
+            "Payment date",
+            "date",
+            page === 9 && month !== day().slice(0, 7) ? month + "-01" : day(),
+          ) +
+          select("method", "Paid by", ["Cash", "Bank"], "Cash") +
+          note("Description")
+        : "");
   } else if (kind === "track") {
     title = opts.type || x.type;
     extra.type = title;
@@ -1191,6 +1459,13 @@ function editor(kind, x = {}, opts = {}) {
         if (data.mode === "single") data.count = 1;
         if (data.mode !== "custom") data.interval = 1;
       }
+      if (kind === "student" && !old) {
+        data.father = data.father.trim() || "—";
+        return save("enroll", undefined, { students: [data] });
+      }
+      if (kind === "payment" && !old)
+        return reviewPayment({ ...data, ...extra, kind }, data);
+      if (kind === "student" && !data.father.trim()) data.father = "—";
       await save(
         kind === "access" ? "access" : old ? "edit" : "add",
         kind === "access" ? "access-accountant" : x.id,
@@ -1198,10 +1473,19 @@ function editor(kind, x = {}, opts = {}) {
         why,
       );
     },
-    kind === "payment" && !old ? "Confirm payment" : "Save",
+    kind === "payment" && !old ? "Review payment" : "Save",
   );
   if (kind === "plan") preview();
   if (kind === "student") updateAdmissionInterval();
+  if (kind === "payment" && !old) bindPayment(bill(extra.bill));
+  if (kind === "student" && !old) bindAdmission();
+  if (kind === "salary" || kind === "expense") {
+    const f = $("#editor").elements.method;
+    if (old && !x.method) {
+      f.prepend(new Option("Choose method", "", "", true));
+      f.value = "";
+    }
+  }
 }
 function updateAdmissionInterval() {
   const { admissionCount, admissionInterval } = $("#editor").elements;
@@ -1232,8 +1516,10 @@ function error(err) {
   const el = dlg.open
     ? dlg.querySelector(".error")
     : $("#login .error") || $("#settings .error");
-  if (el) el.textContent = err.message;
-  else flash(err.message);
+  if (el) {
+    el.textContent = err.message;
+    el.scrollIntoView({ block: "nearest" });
+  } else flash(err.message);
 }
 document.addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -1246,7 +1532,14 @@ document.addEventListener("submit", async (ev) => {
   ev.submitter?.setAttribute("disabled", "");
   try {
     if (form.id === "login") {
-      await api("login", { role, pin: values.pin });
+      try {
+        await api("login", { role, pin: values.pin });
+      } catch (err) {
+        form.elements.pin.value = "";
+        form.elements.pin.oninput();
+        form.elements.pin.focus();
+        throw err;
+      }
       await sync(true);
     } else if (form.id === "settings") {
       rev = version;
@@ -1260,6 +1553,18 @@ document.addEventListener("submit", async (ev) => {
   }
 });
 document.addEventListener("input", (ev) => {
+  if (ev.target.id === "q") {
+    const q = ev.target.value;
+    $("#matches").innerHTML = q.trim()
+      ? b.students
+          .filter((s) => desk.matched(s, q))
+          .slice(0, 7)
+          .map(desk.personLink)
+          .join("") || '<div class="empty">No students found</div>'
+      : "";
+  }
+  if (ev.target.name === "counted" || ev.target.name === "openingCash")
+    closingAmounts();
   if (ev.target.id === "find") {
     search = ev.target.value;
     render();
@@ -1274,6 +1579,7 @@ document.addEventListener("change", (ev) => {
     v = ev.target.value;
   if (!k) return;
   if (k === "month" && v) month = v;
+  if (k === "closingDate" && v && v <= day()) closingDate = v;
   if (k === "course") course = v;
   if (k === "batch") batch = v;
   if (k === "yr") yr = v;
@@ -1284,11 +1590,94 @@ document.addEventListener("change", (ev) => {
 async function click(a, k) {
   const x = by(k);
   if (a === "role") {
+    if (session) return;
     role = k;
-    sign();
+    const form = $("#login");
+    form.classList.toggle("staff", role === "accountant");
+    form.elements.username.value = role;
+    form
+      .querySelectorAll("[data-a=role]")
+      .forEach((b) =>
+        b.setAttribute("aria-pressed", String(b.dataset.id === role)),
+      );
+    const pin = form.elements.pin;
+    pin.type = "password";
+    $("#reveal").setAttribute("aria-pressed", "false");
+    $("#reveal").setAttribute("aria-label", "Show PIN");
+    pin.value = "";
+    pin.oninput();
+    pin.focus();
     return;
   }
   if (!session) return;
+
+  if (a === "menu") {
+    document.body.classList.toggle("drawer");
+    return;
+  }
+  if (a === "collect" || a === "findStudent" || a === "printPick")
+    return pick(a);
+  if (a === "pickFee") return pickFee(k);
+  if (a === "remind") return reminder(k);
+  if (a === "copy") {
+    const box = $("#message");
+    box.focus();
+    box.select();
+    try {
+      await navigator.clipboard.writeText(box.value);
+      dlg.querySelector("[data-a=copy]").textContent = "Message copied";
+    } catch {
+      dlg.querySelector("[data-a=copy]").textContent = "Press Ctrl+C to copy";
+    }
+    return;
+  }
+  if (a === "studentChallans") {
+    id = k;
+    search = batch = course = yr = "";
+    page = 8;
+    dlg.close();
+    render();
+    window.scrollTo(0, 0);
+    return;
+  }
+  if (a === "period") {
+    period = +k;
+    render();
+    return;
+  }
+  if (a === "pendingFilter") {
+    pendingFilter = k;
+    render();
+    return;
+  }
+  if (a === "closeDay") return confirmClosing();
+  if (a === "editBill") return billEditor(x);
+  if (a === "tariff") return tariffEditor(k);
+  if (a === "existing") return editor("student", {}, { existing: true });
+  if (a === "import") return importBatch();
+  if (a === "template")
+    return desk.download("Jinnah-import-template.csv", csvHeader + "\\r\\n");
+  if (a === "allpayments")
+    return modal(
+      "Payment history",
+      '<div class="importList">' + desk.recent(b, true) + "</div>",
+    );
+  if (a === "csv" && admin) {
+    const months = Array.from({ length: 6 }, (_, i) => delta(month, i - 5));
+    desk.exportReport(
+      b,
+      (x) =>
+        range === "All dates" ||
+        (range === "Month"
+          ? x.date.startsWith(month)
+          : months.includes(x.date.slice(0, 7))),
+      new Set(
+        b.students.filter((s) => !batch || s.batch === batch).map((s) => s.id),
+      ),
+    );
+    return;
+  }
+
   if (a === "close") {
     dlg.close();
     return;
@@ -1308,6 +1697,10 @@ async function click(a, k) {
   }
   if (a === "page" || a === "audit") {
     page = a === "audit" ? 1 : Number(k);
+    document.body.classList.remove("drawer");
+    dlg.close();
+    window.scrollTo(0, 0);
+    if (page === 9) month = day().slice(0, 7);
     search = batch = yr = course = "";
     tab = 0;
     if (page === 1) await loadAudit();
@@ -1327,6 +1720,7 @@ async function click(a, k) {
       [
         x.date + " · " + z.head + " · Year " + z.year,
         "Received " + money(x.amount) + " by " + x.method,
+        ...receiptMonths(x),
         "Recorded by " + x.actor,
         x.note,
       ],
@@ -1355,10 +1749,15 @@ async function click(a, k) {
   } else if (a === "challan") {
     const z = bill(k);
     return modal(
-      "Installment schedule",
-      name(z.person) +
-        schedule(z) +
-        (z.kind === "plan" ? btn("edit", "Edit fee schedule", "", k) : ""),
+      z.head + " · Installment schedule",
+      '<div class="row between wrap"><div>' +
+        name(z.person) +
+        '</div><div class="row wrap">' +
+        (z.left ? btn("pay", "Collect Fee", "primary sm", k) : "") +
+        studentBtn(z.person) +
+        (z.kind === "plan" ? btn("edit", "Edit fee schedule", "sm", k) : "") +
+        "</div></div>" +
+        schedule(z),
     );
   } else if (a === "addStudent") return editor("student");
   else if (a === "addPlan" || a === "supply") {
@@ -1368,8 +1767,10 @@ async function click(a, k) {
       {},
       { student: k, head: a === "supply" ? "Supplementary" : "Tuition" },
     );
-  } else if (a === "pay") return editor("payment", {}, { bill: k });
-  else if (a === "track") {
+  } else if (a === "pay") {
+    const [key, target] = k.split("|");
+    return editor("payment", {}, { bill: key, target });
+  } else if (a === "track") {
     const [student, type] = k.split("|");
     return editor("track", {}, { student, type });
   } else if (a === "access")
@@ -1379,10 +1780,16 @@ async function click(a, k) {
   else if (a === "edit") return editor(x.kind, x);
   else if (a === "void" || a === "restore") {
     return modal(
-      a === "void" ? "Void entry" : "Restore entry",
-      `<p>${e(labelOf(x))} ${x.amount ? money(x.amount) : ""}</p><div class="hint">Balances will be recalculated. The original entry stays in the audit trail.</div><label>Reason<input required minlength="3" maxlength="300" name="reason"></label>`,
+      a === "void" ? "Cancel entry" : "Restore cancelled entry",
+      `<p>${e(labelOf(x))} ${x.amount ? money(x.amount) : ""}</p><div class="hint">${
+        a === "void"
+          ? "This removes the entry from active totals and recalculates balances. A full record is kept in Activity & Audit."
+          : "This restores the entry back into active totals and recalculates balances."
+      }</div><label>Reason<input required minlength="3" maxlength="300" name="reason" placeholder="${
+        a === "void" ? "e.g. Wrong amount entered" : "e.g. Cancelled by mistake"
+      }"></label>`,
       (d) => save(a, k, {}, d.reason),
-      "Confirm " + a,
+      a === "void" ? "Confirm cancel" : "Confirm restore",
     );
   } else if (a === "history") {
     const result = await api("audit?item=" + encodeURIComponent(k));
@@ -1392,7 +1799,7 @@ async function click(a, k) {
       result.events
         .map((z) =>
           panel(
-            "#" + z.seq + " · " + z.action + " · " + z.actor,
+            "#" + z.seq + " · " + actionLabel(z.action) + " · " + z.actor,
             `<div class="pad">${time(z.at)}<p>${e(z.reason)}</p></div>` +
               table(["Field", "Previous", "New"], diff(z)),
           ),
@@ -1413,6 +1820,456 @@ async function click(a, k) {
 }
 document.addEventListener("click", (ev) => {
   const el = ev.target.closest("[data-a]");
+  if ($("#matches") && !ev.target.closest("#global"))
+    $("#matches").innerHTML = "";
+  if (ev.target.id === "shade") document.body.classList.remove("drawer");
+  if (el?.closest("#matches")) {
+    $("#q").value = "";
+    $("#matches").innerHTML = "";
+  }
   if (el && !busy) click(el.dataset.a, el.dataset.id).catch(error);
 });
+dlg.addEventListener("close", () => {
+  if (!dlg.open) {
+    dlg.replaceChildren();
+    submitter = null;
+  }
+});
 sync(true).catch(() => exit());
+
+function tariff(course) {
+  return (
+    active(rows, "tariff").find((x) => x.course === course) || {
+      admission: 0,
+      tuition: 0,
+      board: 0,
+      exam: 0,
+    }
+  );
+}
+const feeKeys = ["admission", "tuition", "board", "exam"];
+function tariffEditor(course) {
+  const t = tariff(course);
+  modal(
+    course + " · Fee defaults",
+    '<div class="fields">' +
+      feeKeys
+        .map((k, i) =>
+          fieldNumber(
+            k,
+            ["Admission", "Tuition", "Board exam", "Internal exam"][i],
+            t[k],
+          ),
+        )
+        .join("") +
+      (t.id
+        ? '<label class="full">Reason<input name="reason" minlength="3" required></label>'
+        : "") +
+      '<small class="full">These amounts apply to new admissions only.</small></div>',
+    (d) =>
+      save(
+        t.id ? "edit" : "add",
+        t.id,
+        { kind: "tariff", course, ...d },
+        d.reason,
+      ),
+  );
+}
+function tariffPanel() {
+  return panel(
+    "Course fee defaults",
+    table(
+      ["Program", "Admission", "Tuition", "Board exam", "Internal exam", ""],
+      courses.map((c) => [
+        c,
+        ...feeKeys.map((k) => money(tariff(c)[k])),
+        btn("tariff", "Edit", "lite", c),
+      ]),
+    ),
+  );
+}
+const fieldNumber = (k, label, value = 0) =>
+  `<label>${label}<input type="number" name="${k}" min="0" max="100000000" step="1" required value="${e(value)}"></label>`;
+function admissionFields(existing) {
+  return `<div class="full separator"></div><div class="full"><h3>Fee plan</h3><small>Use zero for fees you will add later. Tuition starts on the admission date. Exam fees are one-time charges.</small></div>
+ ${fieldNumber("tuition", "Total tuition (PKR)")}${fieldNumber("count", "Monthly tuition installments", 12)}
+ ${fieldNumber("board", "Board exam")}${fieldNumber("exam", "Internal exam")}${fieldNumber("discount", "Tuition discount")}
+ ${existing ? '<div class="full note">Opening amounts reduce the oldest installments first. They do not count as income received today.</div>' + ["opening", "tuitionPaid", "boardPaid", "examPaid"].map((k, i) => fieldNumber(k, ["Admission", "Tuition", "Board exam", "Internal exam"][i] + " already paid")).join("") : ""}
+ <div class="full note" id="admissionTotal"></div>`;
+}
+function bindAdmission() {
+  const form = $("#editor"),
+    f = form.elements;
+  const update = () => {
+    const d = Object.fromEntries(new FormData(form));
+    const charged =
+      feeKeys.reduce((a, k) => a + Number(d[k]), 0) - Number(d.discount);
+    const paid = ["opening", "tuitionPaid", "boardPaid", "examPaid"].reduce(
+      (a, k) => a + Number(d[k] || 0),
+      0,
+    );
+    $("#admissionTotal").innerHTML =
+      line("Total charges", money(charged)) +
+      line("Previously paid", money(paid)) +
+      line("Remaining", money(charged - paid));
+  };
+  form.addEventListener("input", update);
+  f.course.onchange = () => {
+    const t = tariff(f.course.value);
+    for (const key of feeKeys) f[key].value = t[key];
+    update();
+  };
+  f.course.onchange();
+}
+const csvHeader =
+  "Roll,Name,Course,Admission date,Admission fee,Admission paid,Tuition,Tuition paid,Installments,Father,Batch";
+function importBatch() {
+  modal(
+    "Import existing students",
+    `<div class="stack"><p>Paste Excel rows or choose a CSV file. Use whole PKR without commas, dates in YYYY-MM-DD format and up to 100 rows. The last two columns are optional.</p>
+ <div class="hint">${csvHeader.split(",").join(" · ")}</div>${btn("template", ic("download", 15) + "Download CSV template", "lite")}
+ <label>CSV or tab-separated file<input type="file" id="csv" accept=".csv,.tsv,.txt"></label><label>Rows from Excel<textarea name="rows" rows="6" required></textarea></label>
+ <small>Courses · LHV, CMW or Pharmacy. Admission is one-time. Tuition installments start on admission. Earlier payments reduce balances without creating new receipts.</small></div>`,
+    (d) => {
+      const lines = d.rows
+        .trim()
+        .split(/\r?\n/)
+        .filter((x) => x.trim());
+      if (/^"?roll"?(?:,|\t)/i.test(lines[0])) lines.shift();
+      if (!lines.length || lines.length > 100)
+        throw Error("Use 1 to 100 rows.");
+      const rolls = new Set(b.students.map((s) => s.roll));
+      const students = lines.map((text, i) => {
+        const fail = (msg) => {
+          throw Error("Row " + (i + 1) + " · " + msg);
+        };
+        const cells = text
+          .split(text.includes("\t") ? "\t" : ",")
+          .map((v) => v.trim().replace(/^"|"$/g, "").trim());
+        if (
+          cells.length < 9 ||
+          cells.length > 11 ||
+          !cells.slice(0, 9).every(Boolean)
+        )
+          fail("Check the columns and fill in all nine required values.");
+        const [
+          r,
+          name,
+          c,
+          date,
+          admission,
+          opening,
+          tuition,
+          tuitionPaid,
+          count,
+          father,
+          batch,
+        ] = cells;
+        const roll = r.toUpperCase(),
+          course = courses.find((k) => k.toLowerCase() === c.toLowerCase());
+        if (rolls.has(roll)) fail("Duplicate roll number · " + roll);
+        rolls.add(roll);
+        if (
+          !course ||
+          !/^20\d\d-\d\d-\d\d$/.test(date) ||
+          isNaN(Date.parse(date)) ||
+          !new Date(date).toISOString().startsWith(date) ||
+          date > day()
+        )
+          fail("Check program and admission date.");
+        if (
+          !cells
+            .slice(4, 9)
+            .every((x) => /^\d+$/.test(x) && Number(x) <= 100000000) ||
+          +opening > +admission ||
+          +tuitionPaid > +tuition ||
+          +count < 1 ||
+          +count > 36 ||
+          (+tuition > 0 && +tuition < +count)
+        )
+          fail("Check fees and installments.");
+        return {
+          roll,
+          name,
+          course,
+          date,
+          admission,
+          opening,
+          tuition,
+          tuitionPaid,
+          count,
+          father: father || "—",
+          batch: batch || monthName(date),
+          year: "1",
+          status: "Active",
+        };
+      });
+      modal(
+        "Review " + students.length + " students",
+        '<div class="importList">' +
+          table(
+            ["Name", "Roll", "Batch", "Fee", "Already paid", "Left"],
+            students.map((s) => {
+              const amount = +s.admission + +s.tuition,
+                paid = +s.opening + +s.tuitionPaid;
+              return [
+                e(s.name),
+                e(s.roll),
+                e(s.batch),
+                money(amount),
+                money(paid),
+                money(amount - paid),
+              ];
+            }),
+          ) +
+          '</div><p class="note">All rows will be added as first year students. Check the totals before importing.</p>',
+        () => save("enroll", undefined, { students }),
+        "Import students",
+      );
+    },
+    "Review batch",
+  );
+  $("#csv").onchange = async (ev) => {
+    const file = ev.target.files[0],
+      box = $("#editor").elements.rows;
+    if (!file) return;
+    try {
+      if (file.size > 131072) throw Error("Please choose a smaller batch.");
+      box.value = await file.text();
+    } catch (err) {
+      error(err);
+    }
+  };
+}
+function billEditor(x) {
+  const paid = b.expenses.find(
+      (p) => p.category === x.id && p.date.startsWith(month),
+    ),
+    rate = categoryRate(x, month),
+    future = categoryRate(x, advance(month + "-01", 1).slice(0, 7));
+  const choices = [
+    [
+      "month",
+      paid
+        ? "This month only · correct the paid bill"
+        : "This month only · change estimate",
+    ],
+    ["future", "Future months only · change default"],
+    [
+      "both",
+      paid
+        ? "Both · paid bill and future default"
+        : "Both · estimate and future default",
+    ],
+  ];
+  modal(
+    x.name + " · " + monthName(month + "-01"),
+    `<div class="stack"><div class="hint">${line("This month’s estimate", money(rate))}${line("Expense ledger", paid ? money(paid.amount) : "No payment yet")}${line("Next month", money(future))}</div>
+ ${fieldNumber("amount", "New amount (PKR)", paid?.amount ?? rate)}
+ <div><strong>What should change?</strong>${choices.map(([v, t], i) => `<label class="option"><input type="radio" name="scope" value="${v}" ${i === 0 ? "checked" : ""}>${t}</label>`).join("")}</div>
+ <div class="note" id="billEffect"></div><label>Reason for change<input name="reason" minlength="3" required placeholder="e.g. Corrected extra zero"></label></div>`,
+    (d) =>
+      save("bill", x.id, { scope: d.scope, amount: d.amount, month }, d.reason),
+    "Save changes",
+  );
+  const f = $("#editor");
+  (f.oninput = () => {
+    const form = new FormData(f),
+      v = +form.get("amount"),
+      scope = form.get("scope");
+    $("#billEffect").innerHTML =
+      line(
+        "Ledger after saving",
+        paid ? money(scope === "future" ? paid.amount : v) : "No payment",
+      ) + line("Future default", money(scope === "month" ? future : v));
+  })();
+}
+function closingAmounts() {
+  const t = deskTotals(b, closingDate),
+    opening = +$("[name=openingCash]").value,
+    counted = +$("[name=counted]").value,
+    expected = opening + t.balance,
+    diff = counted - expected;
+  const text =
+    $("[name=counted]").value === ""
+      ? "Enter counted cash to see the difference."
+      : diff === 0
+        ? "Balanced · Cash matches exactly."
+        : (diff < 0 ? "Short by " : "Extra cash ") + money(Math.abs(diff));
+  $("#difference").innerHTML = line("Expected cash", money(expected)) + e(text);
+  return { expected, counted, opening, diff };
+}
+function confirmClosing() {
+  for (const key of ["openingCash", "counted"])
+    if (!$("[name=" + key + "]").reportValidity()) return;
+  const { counted, opening, expected, diff } = closingAmounts(),
+    prior = b.closings.find((x) => x.date === closingDate);
+  modal(
+    "Review cash count",
+    '<div class="hint">' +
+      line("Date", fmt(closingDate)) +
+      line("Expected", money(expected)) +
+      line("Counted", money(counted)) +
+      line("Difference", money(diff)) +
+      "</div><label>" +
+      (diff
+        ? "Explain the difference"
+        : prior
+          ? "Reason for change"
+          : "Notes (optional)") +
+      '<input name="note" maxlength="200" ' +
+      (diff || prior ? 'required minlength="3"' : "") +
+      "></label>",
+    (d) =>
+      save(
+        prior ? "edit" : "add",
+        prior?.id,
+        { kind: "closing", date: closingDate, opening, counted, note: d.note },
+        d.note,
+      ),
+    "Save closing",
+  );
+}
+function pick(mode) {
+  modal(
+    {
+      collect: "Collect fee",
+      findStudent: "Find student",
+      printPick: "Print challan",
+    }[mode],
+    '<div class="stack"><input type="search" aria-label="Find student" id="pick" placeholder="Student name, father or roll number"><div id="pickResults"></div></div>',
+  );
+  const q = $("#pick");
+  q.oninput = () =>
+    ($("#pickResults").innerHTML = desk.pickList(b, mode, q.value));
+  q.oninput();
+  q.focus();
+}
+function pickFee(k) {
+  const list = b.bills
+    .filter((x) => x.student === k && x.left)
+    .sort((a, b) =>
+      a.schedule
+        .find((p) => p.left)
+        .date.localeCompare(b.schedule.find((p) => p.left).date),
+    );
+  if (list.length === 1) return editor("payment", {}, { bill: list[0].id });
+  if (!list.length) return ledger(k);
+  modal(
+    "Choose a fee",
+    name(by(k)) +
+      table(
+        ["Fee", "Due now", "Balance", ""],
+        list.map((x) => [
+          e(x.head) + " · Y" + x.year + "<small>" + e(x.note) + "</small>",
+          money(due(x)),
+          money(x.left),
+          btn("pay", "Collect", "lite", x.id),
+        ]),
+      ),
+  );
+}
+function reminder(k) {
+  const x = desk.studentStats(b).find((x) => x.s.id === k);
+  modal(
+    "WhatsApp reminder",
+    name(x.s) +
+      `<div class="stack"><label>Message preview<textarea id="message" rows="5">Assalam-o-Alaikum. ${e(x.s.name)} (${e(x.s.roll)}) ki ${money(x.due)} fees baqi hai. Meherbani karke accounts office se rabta karein. Shukriya, Jinnah Institute.</textarea></label><small>Check the recipient before sharing. No message is sent automatically.</small>${btn("copy", "Copy message", "primary")}</div>`,
+  );
+}
+
+function bindPayment(a) {
+  const input = $("#editor").elements.amount,
+    target = $("#editor").elements.target;
+  const update = () => {
+    const value = Number(input.value),
+      parts = a.schedule.filter(
+        (p) =>
+          !target ||
+          target.value === "auto" ||
+          target.value === "full" ||
+          target.value === p.date,
+      );
+    const max = sum(parts, "left");
+    const preview = paymentPreview(parts, value);
+    $("#allocation").innerHTML =
+      (target?.value === "auto"
+        ? "<small>Oldest unpaid installment first</small>"
+        : "") +
+      (!Number.isSafeInteger(value) || value <= 0
+        ? ""
+        : value > max
+          ? '<div class="error">Amount exceeds the selected balance.</div>'
+          : preview
+              .map(
+                (part) =>
+                  `<div class="row between"><span>${monthName(part.date)}</span><strong>${money(part.paid)}</strong>${part.left ? badge(money(part.left) + " left", "warn") : badge("Clears month", "good")}</div>`,
+              )
+              .join("") +
+            line("Fee balance after payment", money(a.left - value)));
+  };
+  if (target)
+    target.onchange = () => {
+      input.readOnly = target.value === "full";
+      input.value =
+        target.value === "full"
+          ? a.left
+          : a.schedule.find(
+              (p) =>
+                p.left && (target.value === "auto" || p.date === target.value),
+            )?.left || 0;
+      update();
+    };
+  input.oninput = update;
+  update();
+}
+function reviewPayment(data, original) {
+  const a = bill(data.bill);
+  if (data.target === "full") data.target = "auto";
+  const parts = paymentPreview(
+    a.schedule.filter(
+      (p) => !data.target || data.target === "auto" || p.date === data.target,
+    ),
+    +data.amount,
+  );
+  if (!parts.length || sum(parts, "paid") !== +data.amount)
+    throw Error("Check payment amount and installment.");
+  if (data.date > day() || data.date < a.person.date)
+    throw Error("Check payment date.");
+  const duplicate = b.payments.some(
+    (p) =>
+      p.bill === a.id &&
+      p.amount === +data.amount &&
+      p.date === data.date &&
+      (!p.parts || p.parts.some((z) => parts.some((y) => y.date === z.date))),
+  );
+  const initialRev = rev;
+  modal(
+    "Review payment",
+    name(a.person) +
+      '<div class="hint">' +
+      line("Fee", e(a.head)) +
+      line("Payment date", data.date) +
+      line("Method", e(data.method)) +
+      parts.map((p) => line(monthName(p.date), money(p.paid))).join("") +
+      line("Received", money(data.amount)) +
+      line("Remaining", money(a.left - Number(data.amount))) +
+      "</div>" +
+      (duplicate
+        ? '<label class="notice option"><input type="checkbox" required> A matching payment exists. Confirm this is a separate payment.</label>'
+        : "") +
+      btn("changePayment", "Edit payment", "line"),
+    () => save("add", undefined, data),
+    "Confirm payment",
+  );
+  rev = initialRev;
+  dlg.querySelector("[data-a=changePayment]").onclick = (ev) => {
+    ev.stopPropagation();
+    editor("payment", {}, { bill: a.id, target: data.target });
+    const form = $("#editor");
+    for (const [k, v] of Object.entries(original))
+      if (form.elements[k]) form.elements[k].value = v;
+    form.elements.amount.oninput?.();
+    rev = initialRev;
+  };
+}

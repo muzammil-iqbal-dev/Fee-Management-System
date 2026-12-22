@@ -1,5 +1,10 @@
 import {
   active,
+  advance,
+  categoryRate,
+  sum,
+  deskTotals,
+  paymentPreview,
   books,
   heads,
   courses,
@@ -71,12 +76,16 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
     const n = Number(v[k]);
     check(
       v[k] !== "" && Number.isSafeInteger(n) && n >= min && n <= max,
-      k === "admissionCount" ? "Choose one-time payment or 2 to 36 installments." :
-      k === "admissionInterval" ? "Choose a payment interval of 1 to 12 months." :
-      "Check " + k,
+      k === "admissionCount"
+        ? "Choose one-time payment or 2 to 36 installments."
+        : k === "admissionInterval"
+          ? "Choose a payment interval of 1 to 12 months."
+          : "Check " + k,
     );
     return n;
   };
+  const numOptional = (key, fallback) =>
+    v[key] === undefined ? fallback : num(key);
   const pick = (k, values) => {
     check(values.includes(v[k]), "Check " + k);
     return v[k];
@@ -142,10 +151,40 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
           reset: !!v.pin,
         });
         break;
+      case "tariff":
+        check(admin, "Admin access required", 403);
+        x.course = pick("course", courses);
+        check(!prior || x.course === prior.course);
+        for (const key of ["admission", "tuition", "board", "exam"])
+          x[key] = num(key);
+        unique((item) => item.course === x.course);
+        break;
+      case "closing": {
+        x.date = date();
+        check(x.date <= day() && (!prior || x.date === prior.date));
+        unique((item) => item.date === x.date);
+        const totals = deskTotals(books(rows), x.date);
+        check(
+          !totals.unknown.length,
+          "Set cash or bank on every paid expense and salary for this day first.",
+        );
+        x.opening = num("opening");
+        x.counted = num("counted");
+        x.expected = x.opening + totals.balance;
+        x.note = t("note", 200, true);
+        check(
+          x.counted === x.expected || x.note.length >= 3,
+          "Explain the difference.",
+        );
+        break;
+      }
       case "student":
         Object.assign(x, {
           name: t("name"),
           father: t("father"),
+          phone: t("phone", 32, true),
+          discount: numOptional("discount", prior?.discount ?? 0),
+          opening: numOptional("opening", prior?.opening ?? 0),
           roll: t("roll", 32).toUpperCase(),
           course: pick("course", courses),
           batch: t("batch", 20),
@@ -184,6 +223,7 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
         Object.assign(x, {
           student: t("student"),
           head: pick("head", heads),
+          opening: numOptional("opening", prior?.opening ?? 0),
           year: pick("year", ["1", "2"]),
           note: t("note", 160, true),
           amount: num("amount", 1),
@@ -212,6 +252,34 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
           receipt:
             prior?.receipt || "JI-" + String(cmd.version + 1).padStart(6, "0"),
         });
+        // Pin only new receipts. Existing pooled payments retain their original treatment.
+        if (!prior || prior.parts) {
+          const base = books(rows.filter((r) => r.id !== prior?.id)).bills.find(
+            (b) => b.id === x.bill,
+          );
+          check(base, "Missing fee");
+          if (prior && v.target === undefined && x.amount === prior.amount)
+            x.parts = prior.parts;
+          else {
+            const target =
+              v.target ??
+              (prior?.parts.length === 1 ? prior.parts[0].date : "auto");
+            const selected = base.schedule.filter(
+              (p) => target === "auto" || p.date === target,
+            );
+            x.parts = paymentPreview(selected, x.amount).map(
+              ({ date, paid }) => ({ date, paid }),
+            );
+            check(
+              sum(x.parts, "paid") === x.amount,
+              "Amount exceeds the selected installment or balance",
+            );
+          }
+        } else
+          check(
+            v.target === undefined || v.target === "auto",
+            "Earlier receipts are allocated oldest first.",
+          );
         check(!prior || x.bill === prior.bill, "Cannot reassign a receipt");
         check(x.date <= day(), "Payment date is in the future");
         break;
@@ -242,6 +310,10 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
         check(x.date <= day());
         break;
       case "salary":
+        x.method =
+          v.method === undefined
+            ? prior?.method
+            : pick("method", ["Cash", "Bank"]);
         Object.assign(x, {
           name: t("name"),
           position: t("position"),
@@ -259,6 +331,10 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
         x.amount = x.base - x.cut;
         break;
       case "expense":
+        x.method =
+          v.method === undefined
+            ? prior?.method
+            : pick("method", ["Cash", "Bank"]);
         Object.assign(x, {
           name: t("name"),
           note: t("note", 250, true),
@@ -275,6 +351,7 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
         break;
       case "category":
         Object.assign(x, { name: t("name", 80), amount: num("amount", 1) });
+        if (prior?.rates) x.rates = prior.rates;
         unique((y) => y.name.toLowerCase() === x.name.toLowerCase());
         break;
       default:
@@ -285,7 +362,13 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
   const students = new Map(book.students.map((s) => [s.id, s])),
     bills = new Map(book.bills.map((b) => [b.id, b]));
   for (const b of book.bills)
-    check(b.person && b.left >= 0, "Student missing or amount exceeds balance");
+    check(
+      b.person &&
+        b.left >= 0 &&
+        b.schedule.every((p) => p.left >= 0) &&
+        sum(b.schedule, "paid") === b.paid,
+      "Missing student or payment conflicts with installment balance or dates",
+    );
   for (const p of book.payments)
     check(
       bills.has(p.bill) && p.date >= bills.get(p.bill).person.date,
@@ -329,4 +412,120 @@ export function change(rows, actor, cmd, now = new Date().toISOString()) {
     }
   }
   return { prior: prior || null, x, reason };
+}
+
+// Expand a single submission into individually auditable journal entries.
+// Validate admissions against the existing rolls and just their own new bills.
+export function changes(rows, actor, cmd, now) {
+  if (cmd.action === "enroll") {
+    const list = cmd.data?.students;
+    check(
+      Array.isArray(list) && list.length > 0 && list.length <= 100,
+      "Submit 1 to 100 students.",
+    );
+    const rolls = new Set(
+      rows.filter((r) => r.kind === "student").map((r) => r.roll),
+    );
+    const entries = [];
+    for (const [index, s] of list.entries()) {
+      try {
+        const group = [];
+        const add = (data) => {
+          const event = change(group, actor, { action: "add", data }, now);
+          group.push(event.x);
+          entries.push({ ...event, action: "add" });
+          return event.x;
+        };
+        const person = add({ ...s, kind: "student" });
+        check(
+          !rolls.has(person.roll),
+          "Roll number already used: " + person.roll,
+          409,
+        );
+        rolls.add(person.roll);
+        const fee = (key, limit = 100000000) => {
+          const n = Number(s[key] ?? 0);
+          check(
+            Number.isSafeInteger(n) && n >= 0 && n <= limit,
+            "Check " + key,
+          );
+          return n;
+        };
+        for (const [key, head] of [
+          ["tuition", "Tuition"],
+          ["board", "Board exam"],
+          ["exam", "Internal exam"],
+        ]) {
+          const gross = fee(key),
+            discount = key === "tuition" ? fee("discount", gross) : 0;
+          const amount = gross - discount,
+            opening = fee(key + "Paid", amount);
+          if (amount)
+            add({
+              kind: "plan",
+              head,
+              student: person.id,
+              year: person.year,
+              date: s.date,
+              amount,
+              opening,
+              count: key === "tuition" ? (s.count ?? 1) : 1,
+              interval: 1,
+              note: discount ? "Tuition discount · Rs. " + discount : "",
+            });
+        }
+      } catch (err) {
+        if (err.status)
+          err.message = "Student " + (index + 1) + " · " + err.message;
+        throw err;
+      }
+    }
+    return entries;
+  }
+  if (cmd.action === "bill") {
+    const { scope, month, amount } = cmd.data || {},
+      reason = cmd.reason;
+    const cat = active(rows, "category").find((x) => x.id === cmd.id);
+    check(
+      cat &&
+        ["month", "future", "both"].includes(scope) &&
+        /^20\d\d-(0[1-9]|1[012])$/.test(month),
+      "Check bill and month",
+    );
+    const value = Number(amount);
+    check(
+      Number.isSafeInteger(value) && value > 0 && value <= 100000000,
+      "Check amount",
+    );
+    const paid = active(rows, "expense").find(
+      (x) => x.category === cat.id && x.date.startsWith(month),
+    );
+    const entries = [];
+    const edit = (item, data) => {
+      entries.push({
+        ...change(
+          rows,
+          actor,
+          { action: "edit", id: item.id, data, reason },
+          now,
+        ),
+        action: "edit",
+      });
+    };
+    if (paid && scope !== "future") edit(paid, { ...paid, amount: value });
+    if (!paid || scope !== "month") {
+      const rates = { ...cat.rates },
+        next = advance(month + "-01", 1).slice(0, 7);
+      if (scope === "month") rates[next] = categoryRate(cat, next);
+      else
+        for (const key of Object.keys(rates))
+          if (key >= next) delete rates[key];
+      if (scope !== "future") rates[month] = value;
+      if (scope !== "month") rates[next] = value;
+      edit(cat, cat);
+      entries.at(-1).x.rates = rates;
+    }
+    return entries;
+  }
+  return [{ ...change(rows, actor, cmd, now), action: cmd.action }];
 }
