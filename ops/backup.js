@@ -10,6 +10,20 @@ const tables = {
   pins: "generation",
   mail: "month",
 };
+export function localSnapshot(db) {
+  db.exec("BEGIN");
+  try {
+    const snapshot = {};
+    for (const [table, key] of Object.entries(tables))
+      snapshot[table] = db
+        .prepare("SELECT * FROM " + table + " ORDER BY " + key)
+        .all();
+    snapshot.last = snapshot.journal.at(-1)?.seq ?? 0;
+    return snapshot;
+  } finally {
+    db.exec("ROLLBACK");
+  }
+}
 export function seal(snapshot, key) {
   const nonce = randomBytes(12),
     cipher = createCipheriv("aes-256-gcm", key, nonce);
@@ -29,32 +43,44 @@ export function open(bytes, key) {
   );
 }
 export function restore(snapshot) {
-  const db = database().raw;
-  for (const table of Object.keys(tables)) {
-    const keys = db
-      .prepare("PRAGMA table_info(" + table + ")")
-      .all()
-      .map((c) => c.name);
-    const stmt = db.prepare(
-      "INSERT INTO " + table + " VALUES(" + keys.map(() => "?").join(",") + ")",
-    );
-    for (const row of snapshot[table]) stmt.run(...keys.map((k) => row[k]));
-  }
-  if (db.prepare("PRAGMA integrity_check").get().integrity_check !== "ok")
-    throw Error("Restore failed");
-  for (const { data } of db.prepare("SELECT data FROM records").iterate()) {
-    const item = JSON.parse(data);
-    if (
-      item.kind === "access" &&
-      !db
-        .prepare("SELECT digest FROM pins WHERE generation=?")
-        .get(item.generation)
-    )
-      throw Error("PIN record missing");
-  }
-  if (snapshot.journal.length !== snapshot.last)
+  if (
+    snapshot.journal.length !== snapshot.last ||
+    snapshot.journal.some((row, i) => row.seq !== i + 1)
+  )
     throw Error("Incomplete journal");
-  return db;
+  const db = database().raw;
+  try {
+    for (const table of Object.keys(tables)) {
+      const keys = db
+        .prepare("PRAGMA table_info(" + table + ")")
+        .all()
+        .map((c) => c.name);
+      const stmt = db.prepare(
+        "INSERT INTO " +
+          table +
+          " VALUES(" +
+          keys.map(() => "?").join(",") +
+          ")",
+      );
+      for (const row of snapshot[table]) stmt.run(...keys.map((k) => row[k]));
+    }
+    if (db.prepare("PRAGMA integrity_check").get().integrity_check !== "ok")
+      throw Error("Restore failed");
+    for (const { data } of db.prepare("SELECT data FROM records").iterate()) {
+      const item = JSON.parse(data);
+      if (
+        item.kind === "access" &&
+        !db
+          .prepare("SELECT digest FROM pins WHERE generation=?")
+          .get(item.generation)
+      )
+        throw Error("PIN record missing");
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 async function pull() {
   const { CF_ACCOUNT, D1_ID, D1_READ_TOKEN } = process.env;

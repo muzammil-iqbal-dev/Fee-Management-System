@@ -1,12 +1,7 @@
 import { check, changes, roleInfo } from "./rules.js";
-import {
-  books,
-  summary,
-  day,
-  advance,
-  money,
-  courses,
-} from "./public/model.js";
+import { day } from "./public/model.js";
+import { reportData, renderReport } from "./report.js";
+export { monthly } from "./report.js";
 const bytes = (s) => new TextEncoder().encode(s);
 const hex = (b) =>
   Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join(
@@ -69,7 +64,12 @@ export async function api(req, env, identity) {
       parse(
         await first("SELECT data FROM records WHERE id=?", "access-" + role),
       ) || roleInfo([], role);
-    const cookieName = url.protocol === "https:" ? "__Host-jinnah" : "jinnah";
+    const cookieName =
+      url.protocol === "https:"
+        ? "__Host-jinnah"
+        : url.port === "8792"
+          ? "jinnah-recovered"
+          : "jinnah";
     const cookie = (token, age) => ({
       "Set-Cookie":
         cookieName +
@@ -81,6 +81,11 @@ export async function api(req, env, identity) {
     });
     if (path === "login" && post) {
       const { role, pin } = body;
+      check(
+        !env.archiveBatch || role === "admin",
+        "Session archive is Admin only",
+        403,
+      );
       check(
         ["admin", "accountant"].includes(role) &&
           typeof pin === "string" &&
@@ -206,6 +211,60 @@ export async function api(req, env, identity) {
       await log(role, event).run();
       return response({ ok: true });
     }
+    if (path === "report" && !post) {
+      check(admin && !env.archiveBatch, "Admin access required", 403);
+      const month = url.searchParams.get("month");
+      check(
+        /^20\d\d-(0[1-9]|1[012])$/.test(month) && month <= day().slice(0, 7),
+        "Choose a current or previous month",
+      );
+      const data = await reportData(db, month);
+      const pdf = await renderReport(data, env);
+      await log(role, "Monthly statement downloaded · " + month).run();
+      return new Response(pdf, {
+        headers: {
+          "Content-Type": "application/pdf",
+          "Cache-Control": "no-store",
+          "Content-Disposition":
+            'attachment; filename="Jinnah-Accounts-' + month + '.pdf"',
+        },
+      });
+    }
+    if (path === "backup" && post && env.localBackups) {
+      check(admin, "Admin access required", 403);
+      if (body.batch !== undefined) {
+        check(
+          typeof body.batch === "string" &&
+            body.batch.length > 0 &&
+            body.batch.length <= 20,
+          "Select an academic session",
+        );
+        check(
+          await first(
+            "SELECT 1 FROM records WHERE json_extract(data,'$.kind')='student' AND json_extract(data,'$.batch')=? LIMIT 1",
+            body.batch,
+          ),
+          "Unknown academic session",
+          404,
+        );
+      }
+      await log(
+        role,
+        body.batch
+          ? "Session backup requested · " + body.batch
+          : "Local encrypted backup requested",
+      ).run();
+      const file = env.localBackups.save(body.batch);
+      check(file, "Backup failed. Check storage and the recovery key.", 503);
+      return new Response(file.bytes, {
+        headers: {
+          "Cache-Control": "no-store",
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": 'attachment; filename="' + file.name + '"',
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
     if (path === "state" && !post) {
       let since = Number(url.searchParams.get("since") || 0);
       check(Number.isSafeInteger(since) && since >= 0);
@@ -240,6 +299,8 @@ export async function api(req, env, identity) {
         removed,
         expiry: session.expiry,
         deskVersion: 2,
+        backup: admin ? env.localBackups?.status() : undefined,
+        archiveBatch: env.archiveBatch,
         remaining: session.expiry - now,
       });
     }
@@ -269,6 +330,7 @@ export async function api(req, env, identity) {
       });
     }
     check(path === "change" && post, "Unknown endpoint", 404);
+    check(!env.archiveBatch, "Academic session archives are read-only.", 403);
     check(
       body.version === version,
       "Records changed. Reload and verify before saving.",
@@ -363,7 +425,11 @@ export async function api(req, env, identity) {
       "Entry already submitted or balance changed. Check the ledger.",
       409,
     );
-    return response({ item: x });
+    // The ledger has committed. A failed backup must never prompt a repeated payment.
+    const backupFailed = env.localBackups
+      ? !env.localBackups.save() || !!env.localBackups.status().sessionFailed
+      : false;
+    return response({ item: x, backupFailed });
   } catch (e) {
     if (!e.status) console.error("Request failed", e.name);
     return response(
@@ -375,83 +441,4 @@ export async function api(req, env, identity) {
       e.status || 500,
     );
   }
-}
-export async function monthly(env, now = Date.now(), send = fetch) {
-  const first = day(now).slice(0, 7) + "-01",
-    month = advance(first, -1).slice(0, 7),
-    end = day(Date.parse(first + "T00:00:00+05:00") - 1);
-  const db = env.DB;
-  if (
-    await db.prepare("SELECT month FROM mail WHERE month=?").bind(month).first()
-  )
-    return;
-  if (!env.BREVO_KEY || !env.REPORT_FROM || !env.ADMIN_EMAIL)
-    throw Error("Configure monthly report secrets");
-  const cutoff = new Date(Date.parse(first + "T00:00:00+05:00")).toISOString();
-  const rows = (
-    await db
-      .prepare(
-        "SELECT j.current AS data FROM journal j JOIN (SELECT max(seq) AS seq FROM journal WHERE at<? GROUP BY item) m ON j.seq=m.seq",
-      )
-      .bind(cutoff)
-      .all()
-  ).results
-    .map(parse)
-    .filter((x) => !x.void);
-  const b = books(rows),
-    m = summary(b, month, end);
-  const changes = (
-    await db
-      .prepare(
-        "SELECT action,count(*) AS n FROM journal WHERE at>=? AND at<? GROUP BY action",
-      )
-      .bind(
-        new Date(Date.parse(month + "-01T00:00:00+05:00")).toISOString(),
-        cutoff,
-      )
-      .all()
-  ).results;
-  const lines = [
-    "Jinnah Institute of Medical Sciences",
-    month,
-    "Active students: " + m.students,
-    "New admissions: " +
-      b.students.filter((s) => s.date.startsWith(month)).length,
-    "Collected: " + money(m.received),
-    "Dues at close: " + money(m.dues),
-    "Expenses: " + money(m.expenses),
-    "Payroll: " + money(m.salary),
-    "Net cash flow: " + money(m.net),
-    "Edits: " + (changes.find((c) => c.action === "edit")?.n || 0),
-    "Voids: " + (changes.find((c) => c.action === "void")?.n || 0),
-  ];
-  for (const course of courses) {
-    const ids = new Set(
-      b.bills.filter((x) => x.person.course === course).map((x) => x.id),
-    );
-    lines.push(
-      course +
-        ": " +
-        money(
-          b.payments
-            .filter((p) => ids.has(p.bill) && p.date.startsWith(month))
-            .reduce((n, p) => n + p.amount, 0),
-        ),
-    );
-  }
-  const res = await send("https://api.brevo.com/v3/smtp/email", {
-    method: "POST",
-    headers: { "api-key": env.BREVO_KEY, "content-type": "application/json" },
-    body: JSON.stringify({
-      sender: { email: env.REPORT_FROM },
-      to: [{ email: env.ADMIN_EMAIL }],
-      subject: "Jinnah monthly accounts | " + month,
-      textContent: lines.join("\n"),
-    }),
-  });
-  if (!res.ok) throw Error("Monthly report failed " + res.status);
-  await db
-    .prepare("INSERT OR IGNORE INTO mail VALUES(?,?)")
-    .bind(month, new Date(now).toISOString())
-    .run();
 }

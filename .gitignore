@@ -7,3 +7,6 @@ node_modules/
 *.bak
 *.log
 dist/
+
+*.key
+*.bak.pending

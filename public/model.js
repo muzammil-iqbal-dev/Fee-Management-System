@@ -185,3 +185,74 @@ export function summary(book, period = "", end = day()) {
 export function snapshot(rows, end) {
   return rows.filter((x) => !x.date || x.date <= end);
 }
+
+// Student, plan and payment ownership cannot be reassigned after creation.
+export function recordStudent(x, lookup) {
+  if (!x) return;
+  if (x.kind === "student") return x;
+  if (x.kind === "payment") return recordStudent(lookup(x.bill), lookup);
+  if (x.kind === "plan" || x.kind === "track") return lookup(x.student);
+}
+
+// Walk a contiguous, newest-first slice of the journal back from the current
+// ledger. Unloaded older entries are already included in each starting total.
+export function paymentBalances(book, events, lookup) {
+  const totals = new Map(),
+    result = new Map();
+  for (const bill of book.bills)
+    totals.set(bill.student, (totals.get(bill.student) || 0) + bill.left);
+  function contribution(x) {
+    if (!x || x.void) return 0;
+    if (x.kind === "payment") return -x.amount;
+    if (x.kind === "student") return x.admission - (x.opening || 0);
+    if (x.kind === "plan") return x.amount - (x.opening || 0);
+    return 0;
+  }
+  for (const event of events) {
+    const x = event.current;
+    const student = recordStudent(x, lookup);
+    if (!student) continue;
+    const after = totals.get(student.id) || 0;
+    const before = after - contribution(x) + contribution(event.prior);
+    if (x.kind === "payment") result.set(event.seq, { before, after });
+    totals.set(student.id, before);
+  }
+  return result;
+}
+
+export function dailyCollections(book, date, today = day()) {
+  const bills = new Map(),
+    students = new Map();
+  for (const bill of book.bills) {
+    bills.set(bill.id, bill);
+    if (!students.has(bill.student))
+      students.set(bill.student, {
+        person: bill.person,
+        total: 0,
+        paid: 0,
+        left: 0,
+        due: 0,
+        received: 0,
+        receipts: [],
+      });
+    const row = students.get(bill.student);
+    row.total += bill.amount;
+    row.paid += bill.paid;
+    row.left += bill.left;
+    row.due += due(bill, today);
+  }
+  const activity = book.payments
+    .filter((p) => p.date === date)
+    .sort((a, b) => b.created.localeCompare(a.created));
+  for (const p of activity) {
+    const charge = bills.get(p.bill);
+    const row = students.get(charge.student);
+    row.received += p.amount;
+    row.receipts.push({ p, head: charge.head });
+  }
+  return [...students.values()]
+    .filter((x) => x.receipts.length)
+    .sort((a, b) =>
+      b.receipts[0].p.created.localeCompare(a.receipts[0].p.created),
+    );
+}

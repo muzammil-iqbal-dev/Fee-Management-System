@@ -47,7 +47,7 @@ const icons = {
 };
 export const ic = (key, size = 18) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[key]}"/></svg>`;
-const logo = `<svg width="39" height="39" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#7459ee"/><path fill="white" d="M18 6h4v4h4v4h-4v4h-4v-4h-4v-4h4zM6 16q8 0 13 6v11q-5-5-13-5zM34 16q-8 0-13 6v11q5-5 13-5z"/><path stroke="#b9acff" stroke-width="1.5" fill="none" d="M7 31q5 0 10 3M33 31q-5 0-10 3"/></svg>`;
+export const logo = `<svg width="39" height="39" viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="12" fill="#7459ee"/><path fill="white" d="M18 6h4v4h4v4h-4v4h-4v-4h-4v-4h4zM6 16q8 0 13 6v11q-5-5-13-5zM34 16q-8 0-13 6v11q5-5 13-5z"/><path stroke="#b9acff" stroke-width="1.5" fill="none" d="M7 31q5 0 10 3M33 31q-5 0-10 3"/></svg>`;
 const style = (n) => `data-tone="${n}"`;
 const medal = (k, n, size = 22) =>
   `<span class="medal" ${style(n)}>${ic(k, size)}</span>`;
@@ -85,7 +85,7 @@ const table = (cols, rows, msg = "No matching entries") =>
     : empty(msg);
 const header = (title, sub = "", tools = "") =>
   `<div class="header"><div><h1>${title}</h1>${sub ? "<p>" + sub + "</p>" : ""}</div>${tools}</div>`;
-const metric = (title, n, sub = "", icon = "", tone = 0) =>
+export const metric = (title, n, sub = "", icon = "", tone = 0) =>
   `<div class="metric" ${style(tone)}><div class="row caption">${icon ? ic(icon, 17) : ""}${title}</div><div class="value">${typeof n === "number" ? big(n) : n}</div>${sub ? "<small>" + sub + "</small>" : ""}</div>`;
 const input = (k, t, v = "", type = "text", extra = "") =>
   `<label>${t}<input name="${k}" type="${type}" value="${esc(v)}" ${extra} ${type === "number" ? 'min="0" step="1" max="100000000" required' : ""}></label>`;
@@ -418,21 +418,44 @@ export function studentRows(book, test, filter, onlyDue) {
     pill(visible.length + " students", "purple"),
   );
 }
-export function recent(book, all = false) {
+export function recent(book, all = false, admin = false) {
+  const left = admin
+    ? new Map(studentStats(book).map((x) => [x.s.id, x.left]))
+    : null;
   const bills = new Map(book.bills.map((x) => [x.id, x]));
   const payments = book.payments
     .slice()
     .sort((a, b) => b.created.localeCompare(a.created));
   return table(
-    ["Student", "Fee", "Payment date", "Method", "Amount", ""],
+    [
+      "Student",
+      "Fee",
+      "Payment date",
+      admin ? "Method / collector" : "Method",
+      "Amount",
+      ...(admin ? ["Total left now"] : []),
+      "",
+    ],
     (all ? payments : payments.slice(0, 5)).map((p) => {
       const x = bills.get(p.bill);
       return [
         personLink(x.person),
         esc(x.head),
         fmt(p.date),
-        esc(p.method),
+        esc(p.method) +
+          (admin
+            ? "<small>" +
+              esc(
+                p.collector === "admin"
+                  ? "Admin"
+                  : p.collector === "accountant"
+                    ? "Accountant"
+                    : "Unknown",
+              ) +
+              "</small>"
+            : ""),
         rs(p.amount),
+        ...(admin ? [rs(left.get(x.student))] : []),
         btn("receipt", "Receipt", p.id, "link mini"),
       ];
     }),
@@ -489,7 +512,7 @@ export function home(book, admin, period) {
    btn("page", "View all " + ic("right", 15), 11, "link"),
  )}
  </div>
- ${panel("Recent payments", recent(book), btn("allpayments", "View all " + ic("right", 15), "", "link"))}
+ ${panel("Recent payments", recent(book, false, admin), (admin ? btn("dailyActivity", "Daily collections", "", "soft mini") : "") + btn("allpayments", "View all " + ic("right", 15), "", "link"))}
  </div>`
   );
 }

@@ -212,11 +212,22 @@ test("Installments preserve rupees, no duplicate tuition, diploma clearance, pay
   Object.assign(env, {
     ADMIN_EMAIL: "admin@example.com",
     BREVO_KEY: "example",
+    REPORT_TO: "owner@example.com",
     REPORT_FROM: "sender@example.com",
   });
   let count = 0;
   const mail = async (url, init) => {
     assert.match(JSON.parse(init.body).textContent, /34,101/);
+    const message = JSON.parse(init.body);
+    assert.deepEqual(message.to, [{ email: "owner@example.com" }]);
+    assert.equal(
+      Buffer.from(message.attachment[0].content, "base64").toString(
+        "ascii",
+        0,
+        5,
+      ),
+      "%PDF-",
+    );
     count++;
     return { ok: true };
   };
@@ -349,4 +360,93 @@ test("Bill edit scopes, audit and cash closing use actual payments", async () =>
   assert.equal((await send(t, 6, { ...close, counted: 4500 })).code, 400);
   assert.equal((await send(t, 6, close)).item.expected, 6000);
   assert.equal((await send(t, 7, close)).code, 409);
+});
+
+test("Backup requests are admin only, backup failure never rolls back a paid receipt", async () => {
+  const { env, request, login, send } = fixture();
+  const t = await login(),
+    accountant = await login("accountant");
+  const s = (await send(t, 0, student)).item;
+  assert.equal((await request("backup", {}, t)).code, 404);
+  env.localBackups = { status: () => ({ failed: true }), save: () => null };
+  assert.equal((await request("backup", {}, accountant)).code, 403);
+  assert.equal((await request("state", null, accountant)).backup, undefined);
+  assert.equal((await request("backup", {}, t)).code, 503);
+  const paid = await send(accountant, 1, {
+    kind: "payment",
+    bill: s.id,
+    amount: 1000,
+    date: day(),
+    method: "Cash",
+  });
+  assert.equal(paid.code, 200);
+  assert.equal(paid.backupFailed, true);
+  const state = await request("state", null, t);
+  assert.equal(state.backup.failed, true);
+  assert.equal(books(state.rows).bills[0].left, 4000);
+});
+
+test("A restored academic session is Admin-only and cannot issue new receipts or change entries", async () => {
+  const { env, request, login, send } = fixture();
+  env.archiveBatch = "Sep 2026–28";
+  const t = await login();
+  assert.equal(
+    (await request("login", { role: "accountant", pin: env.ACCOUNTANT_PIN }))
+      .code,
+    403,
+  );
+  assert.equal(
+    (await request("state", null, t)).archiveBatch,
+    env.archiveBatch,
+  );
+  assert.equal((await send(t, 0, student)).code, 403);
+  assert.equal((await request("state", null, t)).version, 0);
+});
+
+test("Report privacy, month boundary and retry after a rejected delivery", async () => {
+  const { env, login, send, request } = fixture();
+  const t = await login(),
+    clerk = await login("accountant");
+  const { reportData } = await import("../report.js");
+  const date = day(),
+    month = date.slice(0, 7),
+    now = Date.parse(advance(month + "-01", 1) + "T04:00:00Z");
+  const s = (await send(t, 0, { ...student, opening: 1000 })).item;
+  const pay = {
+    kind: "payment",
+    bill: s.id,
+    date,
+    method: "Cash",
+    amount: 2000,
+  };
+  const p = (await send(clerk, 1, pay)).item;
+  await send(t, 2, { ...pay, amount: 1500 }, "edit", p.id);
+  const data = await reportData(env.DB, month);
+  assert.equal(data.pays[0].collector, "accountant");
+  assert.equal(data.m.received, 1500);
+  assert.equal(data.groups[0].paid, 2500);
+  assert.equal(
+    (await reportData(env.DB, advance(month + "-01", -1).slice(0, 7))).students
+      .length,
+    0,
+  );
+  assert.equal((await request("report?month=" + month, null, clerk)).code, 403);
+  Object.assign(env, {
+    BREVO_KEY: "test",
+    REPORT_TO: "office@example.org",
+    REPORT_FROM: "from@example.org",
+  });
+  await assert.rejects(
+    monthly(env, now, async () => new Response("{}", { status: 503 })),
+    /Brevo declined/,
+  );
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM mail").get().n, 0);
+  assert.equal(
+    await monthly(env, now, async () => Response.json({ messageId: "test" })),
+    true,
+  );
+  assert.equal(
+    await monthly(env, now, async () => assert.fail("repeat")),
+    false,
+  );
 });

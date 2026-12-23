@@ -4,20 +4,43 @@ import { createServer } from "node:http";
 import { readFileSync, mkdirSync, existsSync, writeFileSync } from "node:fs";
 import { randomInt } from "node:crypto";
 import { join } from "node:path";
-import { homedir } from "node:os";
-const dir = process.env.JINNAH_LOCAL || join(homedir(), ".jinnah-sandbox");
+import { archives, localBackups, previewDir } from "./ops/local-backup.js";
+const dir = previewDir();
 mkdirSync(dir, { recursive: true });
+if (!existsSync(join(dir, "preview.sqlite")) && archives(dir).length)
+  throw Error(
+    "Ledger missing. Run Recover Backup.cmd to open a separate recovered copy.",
+  );
 const pin = () => String(randomInt(100000, 1000000));
 const localKey = join(dir, "preview.key");
+if (!existsSync(localKey) && archives(dir).length)
+  throw Error(
+    "Preview key missing. Run Recover Backup.cmd to restore a separate copy.",
+  );
 if (!existsSync(localKey))
   writeFileSync(localKey, crypto.randomUUID(), { mode: 0o600, flag: "wx" });
 const env = {
   DB: database(join(dir, "preview.sqlite")),
   PEPPER: readFileSync(localKey, "utf8"),
+  reportFont:()=>readFileSync(new URL("./public/report-urdu.woff",import.meta.url)),
   ADMIN_PIN: pin(),
   ACCOUNTANT_PIN: pin(),
 };
 env.DB.raw.exec("DELETE FROM sessions; DELETE FROM throttle;");
+if (
+  env.DB.raw
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_archive'",
+    )
+    .get()
+) {
+  env.archiveBatch = env.DB.raw
+    .prepare("SELECT batch FROM local_archive")
+    .get().batch;
+} else {
+  env.localBackups = localBackups(dir, env.DB.raw, env.PEPPER);
+  env.localBackups.save();
+}
 const host = "127.0.0.1:" + (process.env.PORT || 8791);
 const types = {
   "/": "text/html",
@@ -51,7 +74,7 @@ createServer(async (req, res) => {
         null,
       );
       res.writeHead(out.status, Object.fromEntries(out.headers));
-      res.end(await out.text());
+      res.end(Buffer.from(await out.arrayBuffer()));
       return;
     }
     if (!Object.hasOwn(types, url.pathname)) {
@@ -81,11 +104,13 @@ createServer(async (req, res) => {
       host +
       "  Admin " +
       env.ADMIN_PIN +
-      "  Accountant " +
-      (env.DB.raw
-        .prepare("SELECT 1 FROM records WHERE id='access-accountant'")
-        .get()
-        ? "Use the PIN set by Admin or reset in Access & rules"
-        : env.ACCOUNTANT_PIN),
+      (env.archiveBatch
+        ? "  | Read-only academic session. Admin only."
+        : "  Accountant " +
+          (env.DB.raw
+            .prepare("SELECT 1 FROM records WHERE id='access-accountant'")
+            .get()
+            ? "Use the PIN set by Admin or reset in Access & rules"
+            : env.ACCOUNTANT_PIN)),
   ),
 );

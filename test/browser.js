@@ -87,6 +87,43 @@ try {
   await p.getByText("Review payment", { exact: true }).waitFor();
   await save();
   await p.getByText("Receipt JI-000002").waitFor();
+  await p.evaluate(() => {
+    window.print = () => {
+      window.printed = document.querySelector("#paper").innerText;
+      window.printCount = (window.printCount || 0) + 1;
+    };
+  });
+  const printSlip = async (mode, count, file) => {
+    await p.locator("#receiptCopies").selectOption(mode);
+    const before = await p.evaluate(() => window.printCount || 0);
+    await btn("printReceipt", "dialog");
+    await p.waitForFunction((n) => window.printCount > n, before);
+    assert.equal(await p.locator("#paper .fee-slip").count(), count);
+    const pdf = await p.pdf({
+      preferCSSPageSize: true,
+      printBackground: false,
+      displayHeaderFooter: true,
+      format: "A4",
+    });
+    if (process.env.JI_RECEIPT_DIR) {
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(join(process.env.JI_RECEIPT_DIR, file + ".pdf"), pdf);
+    }
+    const { PDFDocument } = await import("pdf-lib");
+    assert.equal((await PDFDocument.load(pdf)).getPageCount(), 1);
+  };
+  await printSlip("both", 2, "receipt");
+  const slips = p.locator("#paper .fee-slip");
+  assert.match(await slips.first().textContent(), /Student copy/);
+  assert.match(await slips.last().textContent(), /Office copy/);
+  assert.match(
+    await slips.first().textContent(),
+    /Eleven thousand rupees only/,
+  );
+  assert.match(await slips.first().textContent(), /Rs. 24,000/);
+  await printSlip("office", 1, "office");
+  assert.match(await slips.first().textContent(), /Office copy/);
+  await printSlip("student", 1, "student");
   await btn("ledger", "dialog");
   await btn("addPlan", "dialog");
   await fill("amount", "90000");
@@ -100,18 +137,50 @@ try {
   await shot("home");
   for (let i = 1; i < 10; i++) {
     await page(i);
-    if (i === 1) await p.getByText("Record history").waitFor();
+    if (i === 1) {
+      await p.getByText("Record history", { exact: true }).waitFor();
+      await p.locator(".collection-entry").getByText("Test Student").waitFor();
+      await p.locator(".collection-line").getByText("Rs. 114,000").waitFor();
+      await p
+        .locator(".collection-slip")
+        .getByText("Admin", { exact: true })
+        .waitFor();
+      await shot("daily");
+      await p.locator('[data-filter="auditDate"]').fill("2020-01-01");
+      await p.getByText("No matching payments on this date.").waitFor();
+      await btn("todayAudit");
+      await btn("history", ".collection-slip");
+      await p
+        .locator("dialog")
+        .getByText("Rs. 24,000", { exact: true })
+        .waitFor();
+      await p
+        .locator("dialog")
+        .evaluate((el) =>
+          Promise.all(el.getAnimations().map((a) => a.finished)),
+        );
+      await shot("historyDetail");
+      await btn("close", "dialog");
+      await p.locator('.audit-nav [data-id="1"]').click();
+      await p
+        .locator(".audit-table")
+        .getByText("Fee plan", { exact: true })
+        .or(p.locator(".audit-table").getByText("Tuition", { exact: true }))
+        .first()
+        .waitFor();
+      await shot("historyLog");
+      await btn("history", ".audit-table");
+      const changeText = await p.locator("dialog").innerText();
+      assert.match(changeText, /Test Student · TEST-1/);
+      assert.doesNotMatch(changeText, /[a-f0-9-]{36}|\[object Object\]/i);
+      await btn("close", "dialog");
+    }
     for (let j = 0; j < (await p.locator("main [data-a=tab]").count()); j++)
       await p.locator("main [data-a=tab]").nth(j).click();
   }
   await page(8);
-  await p.evaluate(() => {
-    window.print = () => {
-      window.printed = document.querySelector("#paper").innerText;
-    };
-  });
   await btn("print");
-  await p.waitForFunction(() => window.printed);
+  await p.waitForFunction(() => /Bank copy/i.test(window.printed));
   assert.match(await p.evaluate(() => window.printed), /Bank copy/i);
   await page(3);
   await btn("ledger");
@@ -123,6 +192,7 @@ try {
     name: "Monthly Student",
     father: "Example Parent",
     roll: "TEST-2",
+    batch: "Sep 2026–28",
     admission: "20000",
   }))
     await fill(k, v);
@@ -138,6 +208,12 @@ try {
   await p.getByText("Review payment", { exact: true }).waitFor();
   await save();
   await p.getByText("Receipt JI-000005").waitFor();
+  await printSlip("both", 2, "installments");
+  assert.equal(await p.locator("#paper .slip-parts>div").count(), 6);
+  assert.match(
+    await p.locator("#paper .fee-slip").first().textContent(),
+    /Two thousand five hundred two rupees only/,
+  );
   await btn("close", "dialog");
   assert.match(await monthly.innerText(), /Up to Date/);
   assert.match(await monthly.innerText(), /3\/24 installments paid/);
@@ -202,6 +278,17 @@ try {
   await btn("remind");
   await btn("close", "dialog");
   await page(13);
+  const reportDownload = p.waitForEvent("download", { timeout: 15000 });
+  await btn("reportPdf");
+  const pdf = await reportDownload;
+  assert.match(pdf.suggestedFilename(), /^Jinnah-Accounts-\d{4}-\d{2}\.pdf$/);
+  const { readFileSync } = await import("node:fs");
+  assert.equal(
+    readFileSync(await pdf.path())
+      .subarray(0, 5)
+      .toString(),
+    "%PDF-",
+  );
   await page(0);
   await shot("deskDashboard");
   await p.locator("#q").fill("A-01");
@@ -217,6 +304,69 @@ try {
   assert.equal(await months.nth(5).getAttribute("data-state"), "Paid");
   await btn("close", "dialog");
 
+  await page(2);
+  await p
+    .locator(".backup-details")
+    .getByText("Verified", { exact: true })
+    .waitFor();
+  const downloadPromise = p.waitForEvent("download", { timeout: 8000 });
+  await btn("backup");
+  const download = await downloadPromise;
+  assert.match(download.suggestedFilename(), /^jinnah-.*\.bak$/);
+  const { recoverCopy } = await import("../ops/local-backup.js");
+  const dir = await recoverCopy(
+    await download.path(),
+    join(temp, "recovery.key"),
+    join(temp, "recovered"),
+  );
+  const { database } = await import("../sqlite.js");
+  const recovered = database(join(dir, "preview.sqlite")).raw;
+  const { books, summary } = await import("../public/model.js");
+  const ledger = books(
+    recovered
+      .prepare("SELECT data FROM records")
+      .all()
+      .map((row) => JSON.parse(row.data)),
+  );
+  assert.equal(summary(ledger).received, 14336);
+  assert.equal(summary(ledger).expenses, 5000);
+  assert.equal(ledger.closings[0].counted, 9336);
+  assert.equal(ledger.students.find((s) => s.roll === "A-01").opening, 20000);
+  const monthlyBill = ledger.bills.find((x) => x.count === 24);
+  assert.equal(monthlyBill.schedule[3].paid, 0);
+  assert.equal(monthlyBill.schedule[5].left, 0);
+  assert.ok(ledger.payments.some((p) => p.receipt === "JI-000002"));
+  recovered.close();
+  const singleDownload = p.waitForEvent("download", { timeout: 8000 });
+  await p.locator('[data-a="sessionBackup"][data-id="Sep 2026–28"]').click();
+  const single = await singleDownload;
+  assert.match(single.suggestedFilename(), /^session-Sep-2026-28-/);
+  const sessionDir = await recoverCopy(
+    await single.path(),
+    join(temp, "recovery.key"),
+    join(temp, "recovered"),
+  );
+  const sessionDB = database(join(sessionDir, "preview.sqlite")).raw;
+  const filtered = books(
+    sessionDB
+      .prepare("SELECT data FROM records")
+      .all()
+      .map((row) => JSON.parse(row.data)),
+  );
+  assert.deepEqual(
+    filtered.students.map((x) => x.roll),
+    ["TEST-2"],
+  );
+  assert.equal(filtered.expenses.length, 0);
+  assert.equal(filtered.closings.length, 0);
+  assert.equal(filtered.payments.length, 2);
+  assert.equal(filtered.bills[0].schedule[3].paid, 0);
+  assert.equal(filtered.bills[0].schedule[5].left, 0);
+  assert.equal(
+    sessionDB.prepare("SELECT batch FROM local_archive").get().batch,
+    "Sep 2026–28",
+  );
+  sessionDB.close();
   await btn("logout");
   await p.locator("[data-id=accountant]").click();
   await p.locator("[name=pin]").fill(info.match(/Accountant (\d+)/)[1]);
@@ -235,6 +385,86 @@ try {
     true,
   );
   await shot("mobile-months");
+  await btn("close", "dialog");
+  await p.setViewportSize({ width: 1440, height: 900 });
+  // A different user correcting a receipt must not take credit for its collection.
+  const submitPayment = (id) =>
+    p.evaluate(async (id) => {
+      const { version, rows } = await (await fetch("/api/state")).json();
+      const { bill, date } = rows.find((r) => r.receipt === "JI-000002");
+      const response = await fetch("/api/change", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: id ? "edit" : "add",
+          id,
+          version,
+          nonce: crypto.randomUUID(),
+          reason: id ? "Corrected amount" : "",
+          data: {
+            kind: "payment",
+            bill,
+            date,
+            amount: id ? 750 : 1000,
+            method: "Bank",
+          },
+        }),
+      });
+      const out = await response.json();
+      if (!response.ok) throw Error(out.error);
+      return out.item;
+    }, id);
+  const entry = await submitPayment();
+  await btn("logout");
+  await pin.fill(info.match(/Admin (\d+)/)[1]);
+  await p.locator("#login button.primary").click();
+  await p.locator(".quick").waitFor();
+  await submitPayment(entry.id);
+  await btn("dailyActivity");
+  const row = p.locator(".collection-entry").filter({ hasText: "TEST-1" });
+  await row.locator(".collection-amount").getByText("Rs. 11,750").waitFor();
+  await row.locator(".collection-line").getByText("Rs. 113,250").waitFor();
+  const slip = row
+    .locator(".collection-slip")
+    .filter({ hasText: entry.receipt });
+  await slip.getByText("Accountant", { exact: true }).waitFor();
+  await p
+    .locator(".audit-metrics")
+    .getByText("Rs. 750", { exact: true })
+    .first()
+    .waitFor();
+  await shot("dailyFull");
+  await slip.locator("[data-a=receipt]").click();
+  await p
+    .locator(".receipt-preview")
+    .getByText("Accountant", { exact: true })
+    .waitFor();
+  await btn("close", "dialog");
+  await page(3);
+  await p
+    .locator(".admission-list")
+    .getByText("Received by Accountant")
+    .waitFor();
+  await page(1);
+  await slip.waitFor();
+  await p.setViewportSize({ width: 390, height: 844 });
+  await shot("dailyMobile");
+  const fits = (el) =>
+    el.scrollWidth <= el.clientWidth &&
+    el.getBoundingClientRect().right <= innerWidth;
+  assert.ok(await p.locator(".audit-page").evaluate(fits));
+  await slip.locator("[data-a=history]").click();
+  await p
+    .locator(".trace-summary")
+    .getByText("Accountant", { exact: true })
+    .waitFor();
+  await p
+    .locator(".trace-event")
+    .filter({ hasText: "Corrected amount" })
+    .getByText("Admin", { exact: true })
+    .waitFor();
+  assert.ok(await p.locator(".trace").evaluate(fits));
+  await btn("close", "dialog");
   assert.deepEqual(errors, []);
   console.log("Browser workflow passed");
 } catch (err) {

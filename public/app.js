@@ -2,6 +2,9 @@ import * as desk from "./desk.js";
 const { ic, fmt, line } = desk;
 import {
   books,
+  recordStudent,
+  paymentBalances,
+  dailyCollections,
   deskTotals,
   categoryRate,
   summary,
@@ -127,8 +130,12 @@ let role,
   session = false,
   records = new Map(),
   audit = [],
+  auditDate = "",
+  auditBalances = new Map(),
   logs = [],
   report,
+  backupInfo,
+  archiveBatch,
   timer,
   toastTimer,
   busy = false,
@@ -170,8 +177,12 @@ function exit() {
   b = null;
   rows = [];
   audit = [];
+  auditDate = "";
+  auditBalances.clear();
   logs = [];
   report = null;
+  backupInfo = null;
+  archiveBatch = null;
   version = 0;
   session = false;
   role = "admin";
@@ -216,6 +227,9 @@ async function sync(force = false) {
   if (
     !force &&
     state.version === version &&
+    state.backup?.at === backupInfo?.at &&
+    state.backup?.failed === backupInfo?.failed &&
+    state.backup?.sessionFailed === backupInfo?.sessionFailed &&
     session &&
     currentDay === lastSyncDay
   )
@@ -240,19 +254,182 @@ async function sync(force = false) {
     }, 30000);
   }
   version = state.version;
+  backupInfo = state.backup;
+  archiveBatch = state.archiveBatch;
   for (const x of state.rows) records.set(x.id, x);
   for (const k of state.removed) records.delete(k);
   rows = [...records.values()].filter((x) => !x.void);
   b = books(rows);
+  if (admin) {
+    await receiptOwners(state.rows.filter((x) => x.kind === "payment"));
+    if (start !== epoch || version !== state.version) return;
+  }
   if (!b.students.some((x) => x.id === id)) id = b.students[0]?.id || "";
   if (page === 1) await loadAudit();
   if (session) render();
 }
-async function loadAudit(before = "") {
-  const out = await api("audit?before=" + (before || Number.MAX_SAFE_INTEGER));
-  audit = before ? audit.concat(out.events) : out.events;
+// The last editor is not necessarily the person who took the payment.
+// Resolve legacy corrected receipts from their original immutable journal row.
+async function receiptOwners(payments) {
+  const changed = payments.filter((p) => !p.collector);
+  for (const p of changed) if (p.created === p.updated) p.collector = p.actor;
+  const queue = changed.filter((p) => !p.collector);
+  async function resolve() {
+    while (queue.length) {
+      const p = queue.pop();
+      let before = version + 1;
+      while (before > 1) {
+        const { events } = await api(
+          "audit?item=" + encodeURIComponent(p.id) + "&before=" + before,
+        );
+        if (!events.length) break;
+        const original = events.find((z) => z.action === "add");
+        if (original) {
+          p.collector = original.actor;
+          break;
+        }
+        before = events.at(-1).seq;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, resolve));
+}
+async function loadAudit(before) {
+  const start = epoch,
+    ver = version;
+  const out = await api("audit?before=" + (before || ver + 1));
+  if (start !== epoch || !admin || ver !== version) return;
+  audit = before
+    ? audit.concat(
+        out.events.filter((z) => z.seq < (audit.at(-1)?.seq ?? Infinity)),
+      )
+    : out.events;
+  auditBalances = paymentBalances(b, audit, by);
   logs = out.security;
   report = out.report;
+}
+async function showHistory(k) {
+  const start = epoch,
+    ver = version;
+  const events = [];
+  let cursor = ver + 1;
+  while (cursor > 1) {
+    const result = await api(
+      "audit?item=" + encodeURIComponent(k) + "&before=" + cursor,
+    );
+    if (!session || start !== epoch || ver !== version) return;
+    events.push(...result.events);
+    if (result.events.length < 100) break;
+    cursor = events.at(-1).seq;
+  }
+  const x = by(k),
+    s = who(x);
+  // History opened directly from the ledger may predate the visible audit page.
+  // Read older pages only until we reach this payment.
+  if (x.kind === "payment" && events.length) {
+    if (!audit.length || audit[0].seq !== version) await loadAudit();
+    while (audit.at(-1)?.seq > events.at(-1).seq) {
+      const before = audit.at(-1).seq;
+      await loadAudit(before);
+      if (!session || start !== epoch || ver !== version) return;
+      if (audit.at(-1).seq >= before) break;
+    }
+  }
+  if (!session || start !== epoch || ver !== version) return;
+  const fees = s ? b.bills.filter((z) => z.student === s.id) : [];
+  const heading = s
+    ? '<div class="trace-person">' +
+      studentTag(s) +
+      "<div><b>" +
+      e(s.batch) +
+      "</b><small>Year " +
+      e(s.year) +
+      "</small></div></div>"
+    : "";
+  const snapshot = fees.length
+    ? '<div class="trace-totals">' +
+      line("Total fees", money(sum(fees, "amount"))) +
+      line("Paid to date", money(sum(fees, "paid"))) +
+      line("Due now", money(fees.reduce((n, f) => n + due(f), 0))) +
+      line("Total left now", money(sum(fees, "left"))) +
+      "</div>"
+    : "";
+  const payment = x.kind === "payment";
+  const title = payment
+    ? feeName(x) + " · " + x.receipt
+    : x.head || x.type || x.name || readableKind[x.kind];
+  const summary = payment
+    ? '<div class="trace-summary"><div><small>' +
+      e(title) +
+      "</small><strong>" +
+      money(x.amount) +
+      (x.void ? " · Cancelled" : "") +
+      "</strong><small>" +
+      fmt(x.date) +
+      " · " +
+      e(x.method) +
+      "</small></div><div><small>Received by</small>" +
+      auditRole(x.collector) +
+      "<small>" +
+      time(x.created) +
+      "</small></div></div>"
+    : "<h3>" + e(title) + "</h3>";
+  const timeline = events
+    .map((z) => {
+      const balance = auditBalances.get(z.seq);
+      const changes = diff(z);
+      return (
+        '<article class="trace-event"><div class="trace-heading">' +
+        traceBadge(z) +
+        auditRole(z.actor) +
+        "<small>" +
+        time(z.at) +
+        " · #" +
+        z.seq +
+        "</small></div>" +
+        (z.reason
+          ? '<div class="trace-reason"><b>Reason</b> ' + e(z.reason) + "</div>"
+          : "") +
+        (balance
+          ? '<div class="trace-balances"><span>Before <b>' +
+            money(balance.before) +
+            "</b></span>" +
+            ic("right", 16) +
+            "<span>" +
+            (z.action === "add" ? "After payment" : "After change") +
+            " <b>" +
+            money(balance.after) +
+            "</b></span></div>"
+          : "") +
+        "<dl>" +
+        changes
+          .map(
+            ([key, prev, next]) =>
+              "<div><dt>" +
+              e(key) +
+              "</dt><dd>" +
+              (z.prior
+                ? "<del>" + e(prev) + "</del> " + ic("right", 14) + " "
+                : "") +
+              "<b>" +
+              e(next) +
+              "</b></dd></div>",
+          )
+          .join("") +
+        "</dl></article>"
+      );
+    })
+    .join("");
+  modal(
+    "Change history",
+    '<div class="trace">' +
+      heading +
+      summary +
+      snapshot +
+      '<div class="trace-list">' +
+      timeline +
+      "</div></div>",
+  );
 }
 function modal(title, html, fn = null, label = "Save") {
   rev = version;
@@ -261,15 +438,16 @@ function modal(title, html, fn = null, label = "Save") {
   dlg.classList.toggle(
     "wide",
     !!dlg.querySelector(
-      ".month-grid, .fees-list, .importList, #admissionTotal",
+      ".month-grid, .fees-list, .importList, #admissionTotal, .receipt-preview",
     ),
   );
+  archiveControls(dlg);
   dlg.scrollTop = 0;
   if (!dlg.open) dlg.showModal();
 }
 async function save(action, id, data, reason) {
   const nonce = crypto.randomUUID();
-  const { item } = await api("change", {
+  const { item, backupFailed } = await api("change", {
     action,
     id,
     data,
@@ -283,7 +461,11 @@ async function save(action, id, data, reason) {
     search = "";
   }
   await sync(true);
-  flash("Saved to the ledger");
+  flash(
+    backupFailed
+      ? "Saved. Backup failed. Tell Admin and do not enter this again."
+      : "Saved to the ledger",
+  );
   if (item.kind === "payment" && !item.void) receipt(item);
   else if (
     item.kind === "student" &&
@@ -299,6 +481,39 @@ function windowSelect(k) {
 let period = 7,
   pendingFilter = "All",
   closingDate = day();
+function archiveControls(root) {
+  if (!archiveBatch) return;
+  const actions = [
+    "reportPdf",
+    "addStudent",
+    "addPlan",
+    "pay",
+    "collect",
+    "pickFee",
+    "edit",
+    "existing",
+    "import",
+    "void",
+    "restore",
+    "track",
+    "supply",
+    "closeDay",
+    "editBill",
+    "tariff",
+    "access",
+    "expense",
+    "category",
+    "salary",
+  ];
+  for (const button of root.querySelectorAll("[data-a]")) {
+    if (
+      actions.includes(button.dataset.a) ||
+      (button.dataset.a === "page" &&
+        ["2", "9", "12"].includes(button.dataset.id))
+    )
+      button.remove();
+  }
+}
 function render() {
   if (!session) return;
   const statsPage = () =>
@@ -346,7 +561,25 @@ function render() {
     overview,
   ];
   if (!admin && [1, 2, 13].includes(page)) page = 0;
-  app.innerHTML = desk.layout(page, admin, b, views[page]());
+  const warning = backupInfo?.sessionFailed
+    ? '<div class="note" role="alert">Academic session backup failed. Check storage and retry in Settings.</div>'
+    : backupInfo?.failed
+      ? '<div class="note" role="alert">Local backup failed. Your saved entries are still in the ledger. Check storage and the recovery key, then retry in Settings.</div>'
+      : "";
+  const recovered = archiveBatch
+    ? '<div class="note" role="status"><strong>Read-only session · ' +
+      e(archiveBatch) +
+      "</strong> · Student records only. The original ledger is unchanged.</div>"
+    : location.hostname === "127.0.0.1" && location.port === "8792"
+      ? '<div class="note" role="status"><strong>Recovered copy</strong> · Changes here stay separate from the original ledger.</div>'
+      : "";
+  app.innerHTML = desk.layout(
+    page,
+    admin,
+    b,
+    recovered + warning + views[page](),
+  );
+  archiveControls(app);
   if (page === 0) desk.drawChart(b, period);
   if (page === 12) closingAmounts();
 }
@@ -428,7 +661,10 @@ function overview() {
     heading(
       "Reports",
       "Collections, dues and institute spending",
-      btn("csv", ic("download", 16) + " Export transactions", "primary"),
+      '<div class="row wrap">' +
+        btn("reportPdf", ic("download", 16) + " Monthly PDF", "primary") +
+        btn("csv", ic("download", 16) + " Export transactions", "lite") +
+        "</div>",
     ) +
     `<div class="quickbar"><span>Quick actions:</span>${btn("addStudent", icon("plus") + " New admission", "primary sm")}${btn("page", "Admissions", "lite sm", 3)}${btn("page", "Challans", "lite sm", 8)}${btn("page", "Payroll & Expenses", "lite sm", 9)}</div>` +
     `<div class="tools">${filter("range", ["Month", "Last 6 months", "All dates"], range)}<input aria-label="Month" type="month" data-filter="month" value="${month}">${batchFilter()}</div>` +
@@ -523,7 +759,35 @@ const studentBtn = (s) => btn("ledger", "Fees & Ledger", "lite", s.id);
 const chargeBtn = (x) =>
   (x.left ? btn("pay", "Collect Fee", "primary", x.id) : "") +
   btn("challan", "Challan", "", x.id);
+function paymentAttribution(x) {
+  const collector =
+    by(x.id)?.collector || (x.created === x.updated ? x.actor : null);
+  return collector
+    ? ["Received by", userName(collector)]
+    : ["Last updated by", userName(x.actor)];
+}
 function admissions() {
+  const latest = new Map();
+  for (const p of b.payments) {
+    const previous = latest.get(p.bill);
+    if (!previous || p.created > previous.created) latest.set(p.bill, p);
+  }
+  function lastReceipt(bill) {
+    const p = latest.get(bill.id);
+    if (!p) return bill.opening ? "Opening credit" : "—";
+    const [label, account] = paymentAttribution(p);
+    return (
+      "<strong>" +
+      label +
+      " " +
+      account +
+      "</strong><small>" +
+      e(p.receipt) +
+      " · " +
+      fmt(p.date) +
+      "</small>"
+    );
+  }
   const list = b.bills.filter(
     (x) =>
       x.kind === "student" && find(x, course) && (!yr || yr === x.person.year),
@@ -557,7 +821,7 @@ function admissions() {
             "Student",
             "Admission fee",
             "Status / Months",
-            "Received by / updated",
+            "Latest receipt",
             "Actions",
           ],
           list.map((x) => [
@@ -567,7 +831,7 @@ function admissions() {
               "</small>",
             money(x.amount) + "<small>" + money(x.paid) + " paid</small>",
             status(x),
-            stamp(b.payments.filter((p) => p.bill === x.id).at(-1) || x),
+            lastReceipt(x),
             '<div class="fee-actions">' +
               studentBtn(x.person) +
               chargeBtn(x) +
@@ -1018,7 +1282,7 @@ function ledger(k) {
               money(x.amount),
               e(bill(x.bill).head) +
                 "<small>" +
-                e(x.actor) +
+                e(paymentAttribution(x).join(" ")) +
                 " · " +
                 e(receiptMonths(x).join(", ")) +
                 "</small>" +
@@ -1048,147 +1312,624 @@ function paper(s, title, lines, copies) {
 function receiptMonths(p) {
   return p.parts?.map((a) => monthName(a.date) + " · " + money(a.paid)) || [];
 }
+// Spell the integer PKR amount using the numbering convention used on local receipts.
+function rupeesInWords(amount) {
+  const ones = [
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
+  ];
+  const tens = [
+    "",
+    "",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+  ];
+  function words(n) {
+    if (n < 20) return ones[n];
+    if (n < 100)
+      return tens[Math.floor(n / 10)] + (n % 10 ? "-" + ones[n % 10] : "");
+    for (const [size, label] of [
+      [10000000, "crore"],
+      [100000, "lakh"],
+      [1000, "thousand"],
+      [100, "hundred"],
+    ]) {
+      if (n >= size)
+        return (
+          words(Math.floor(n / size)) +
+          " " +
+          label +
+          (n % size ? " " + words(n % size) : "")
+        );
+    }
+  }
+  const value = words(amount);
+  return (
+    value[0].toUpperCase() +
+    value.slice(1) +
+    (amount === 1 ? " rupee" : " rupees") +
+    " only"
+  );
+}
+const paymentDate = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
+function receiptSlip(x, fee, copy) {
+  const student = fee.person;
+  const field = (label, value) =>
+    `<div><div class="slip-label">${label}</div><div class="slip-value" dir="auto">${e(value)}</div></div>`;
+  const parts = x.parts || [];
+  const allocation =
+    parts.length === 1
+      ? monthName(parts[0].date)
+      : parts.length
+        ? parts.length + " installments"
+        : "Not itemized";
+  const many =
+    parts.length > 1
+      ? `<div class="slip-parts">${parts.map((part) => `<div>${monthName(part.date)} <b>${e(money(part.paid))}</b></div>`).join("")}</div>`
+      : "";
+  return `<div class="fee-slip${parts.length > 6 ? " compact-slip" : ""}">
+   <div class="slip-top">
+     <div class="slip-identity">${desk.logo}<div>
+      <div class="slip-school">Jinnah Institute of Medical Sciences</div>
+      <div class="slip-campus">Sheikhupura <span>•</span> Accounts Office</div>
+     </div></div>
+     <div class="slip-reference"><div class="slip-label">Payment receipt</div><b>${e(x.receipt)}</b></div>
+   </div>
+   <div class="slip-meta">
+     <span class="slip-copy">${copy}</span>
+     <span>Payment date <b>${paymentDate.format(new Date(x.date))}</b></span>
+   </div>
+   <div class="slip-student">
+    ${field("Student name", student.name)}
+    ${field("Father’s name", student.father || "—")}
+    ${field("Roll no.", student.roll)}
+    ${field("Program", student.course)}
+    ${field("Academic session", student.batch)}
+    ${field("Fee year", "Year " + fee.year)}
+   </div>
+   <div class="slip-charge">
+     ${field("Fee description", fee.head)}
+     ${field("Installment", allocation)}
+     ${field("Method", x.method)}
+     ${field("Amount received", money(x.amount))}
+   </div>
+   ${many}
+   <div class="slip-words"><b>In words</b> ${e(rupeesInWords(x.amount))}</div>
+   ${x.note ? `<div class="slip-note"><b>Reference</b> ${e(x.note)}</div>` : ""}
+   <div class="slip-bottom">
+     ${field(...paymentAttribution(x))}
+     ${field("Current " + fee.head.toLowerCase() + " balance", money(fee.left))}
+     <div class="slip-sign">Authorized signature</div>
+   </div>
+ </div>`;
+}
+const receiptCopies = {
+  both: ["Student copy", "Office copy"],
+  student: ["Student copy"],
+  office: ["Office copy"],
+};
+function printPayment(x, fee, mode) {
+  const copies = receiptCopies[mode] || receiptCopies.both;
+  const root = $("#paper");
+  root.innerHTML =
+    '<div class="receipt-sheet">' +
+    copies
+      .map(
+        (copy) =>
+          '<div class="slip-block">' + receiptSlip(x, fee, copy) + "</div>",
+      )
+      .join("") +
+    "</div>";
+  window.print();
+}
 function receipt(x) {
-  const a = bill(x.bill),
-    lines = [
-      x.date + " · " + a.head + " · Year " + a.year,
-      "Received " + money(x.amount) + " by " + x.method,
-      ...receiptMonths(x),
-      "Current balance " + money(a.left),
-      "Recorded by " + x.actor,
-      x.note,
-    ];
+  const fee = bill(x.bill);
   modal(
     "Receipt " + x.receipt,
-    name(a.person) +
-      '<div class="hint">' +
-      lines.map(e).join("<br>") +
+    '<div class="receipt-preview">' +
+      receiptSlip(x, fee, "Student copy") +
       "</div>" +
-      btn("printReceipt", "Print receipt", "primary", x.id) +
-      btn("ledger", "Back to ledger", "", a.student),
+      '<div class="slip-actions"><label>Print copies<select id="receiptCopies"><option value="both">Student + office</option><option value="student">Student only</option><option value="office">Office only</option></select></label>' +
+      btn("ledger", "Back to ledger", "line", fee.student) +
+      btn("printReceipt", ic("print", 16) + " Print receipt", "primary", x.id) +
+      "</div>",
   );
+  $("#receiptCopies").onchange = (ev) => {
+    $(".receipt-preview .slip-copy").textContent =
+      receiptCopies[ev.target.value][0];
+  };
 }
 const actionNames = {
   add: "Added",
   edit: "Edited",
   void: "Cancelled",
   restore: "Restored",
+  configure: "Rules updated",
+  access: "Access updated",
 };
 const actionLabel = (a) => actionNames[a] || a;
+const userName = (value) =>
+  value === "admin"
+    ? "Admin"
+    : value === "accountant"
+      ? "Accountant"
+      : "Unknown";
+const who = (x) => recordStudent(x, by);
+function feeName(x) {
+  const fee = x.kind === "payment" ? by(x.bill) : x;
+  return fee?.kind === "student" ? "Admission" : fee?.head || "Fee";
+}
+const readableKind = {
+  student: "Student",
+  plan: "Fee plan",
+  payment: "Fee payment",
+  expense: "Expense",
+  category: "Monthly bill",
+  salary: "Payroll",
+  track: "Student documents",
+  settings: "Protection rules",
+  access: "Accountant access",
+  closing: "Daily closing",
+  tariff: "Course fees",
+};
+const fields = {
+  student: "Student",
+  bill: "Fee account",
+  head: "Fee type",
+  parts: "Installments",
+  admissionCount: "Installments",
+  admissionInterval: "Months between installments",
+  admissionYear: "Admission year",
+  opening: "Opening credit",
+  roll: "Roll number",
+  course: "Program",
+  batch: "Session",
+  date: "Date",
+  base: "Base salary",
+  cut: "Deduction",
+  paid: "Paid",
+  amount: "Amount",
+  method: "Payment method",
+  father: "Father’s name",
+  receipt: "Receipt number",
+  phone: "Phone",
+  name: "Name",
+  year: "Year",
+  note: "Reference",
+  void: "Record status",
+  admission: "Admission fee",
+  count: "Installments",
+  interval: "Months between installments",
+  category: "Expense category",
+  rates: "Monthly estimates",
+  allowVoid: "Allow cancellations",
+  reason: "Require a reason",
+  lock: "Lock after 24 hours",
+  payrollLock: "Restrict payroll edits",
+  enabled: "Account enabled",
+  reset: "PIN reset",
+  board: "Board exam",
+  exam: "Internal exam",
+};
+const currencyFields = new Set([
+  "admission",
+  "amount",
+  "base",
+  "cut",
+  "discount",
+  "opening",
+  "expected",
+  "counted",
+  "tuition",
+  "exam",
+  "board",
+]);
+function displayField(key, v) {
+  if (v == null || v === "") return "—";
+  if (key === "void") return v ? "Cancelled" : "Active";
+  if (typeof v === "boolean") return v ? "Yes" : "No";
+  if (key === "student" || key === "bill") {
+    const target = by(v),
+      s = who(target);
+    if (!s) return "Unavailable";
+    return [s.name, s.roll, key === "bill" ? feeName(target) : ""]
+      .filter(Boolean)
+      .join(" · ");
+  }
+  if (key === "category") return by(v)?.name || "Unassigned";
+  if (key === "parts") return receiptMonths({ parts: v }).join(" / ") || "—";
+  if (key === "rates")
+    return (
+      Object.entries(v)
+        .sort()
+        .map(([m, n]) => monthName(m + "-01") + " · " + money(n))
+        .join(" / ") || "—"
+    );
+  if (currencyFields.has(key)) return money(v);
+  if (key === "date") return fmt(v);
+  if (key === "month") return monthName(v + "-01");
+  return String(v);
+}
 function diff(event) {
   const before = event.prior || {},
     after = event.current;
-  return Object.keys(after)
+  return [...new Set([...Object.keys(after), ...Object.keys(before)])]
     .filter(
       (k) =>
-        !["id", "generation", "created", "updated", "actor", "kind"].includes(
-          k,
-        ) &&
-        before[k] !== after[k] &&
-        !(k === "void" && event.action === "add"),
+        ![
+          "id",
+          "generation",
+          "created",
+          "updated",
+          "actor",
+          "kind",
+          "collector",
+        ].includes(k) &&
+        JSON.stringify(before[k]) !== JSON.stringify(after[k]) &&
+        !(k === "void" && !event.prior) &&
+        !(!event.prior && after[k] === ""),
     )
-    .map((k) =>
-      k === "void"
-        ? [
-            "status",
-            before[k] === undefined ? "—" : before[k] ? "Cancelled" : "Active",
-            after[k] ? "Cancelled" : "Active",
-          ]
-        : [e(k), e(before[k] ?? "—"), e(after[k])],
-    );
+    .map((k) => [
+      k === "opening" && after.kind === "closing"
+        ? "Opening cash"
+        : fields[k] || k.charAt(0).toUpperCase() + k.slice(1),
+      displayField(k, before[k]),
+      displayField(k, after[k]),
+    ]);
 }
 function labelOf(x) {
-  const s = by(x.student || by(x.bill)?.student || x.bill);
-  return [x.kind, x.receipt || x.name || x.head || x.type, s?.name, s?.roll]
+  const s = who(x);
+  return [
+    readableKind[x.kind],
+    x.receipt,
+    x.kind === "student" ? "" : x.name,
+    x.kind === "payment" ? feeName(x) : x.head,
+    x.type,
+    x.kind === "tariff" ? x.course : "",
+    s?.name,
+    s?.roll,
+    s?.course,
+    s?.batch,
+  ]
     .filter(Boolean)
     .join(" · ");
 }
+const studentTag = (s) =>
+  by(s.id)?.void
+    ? "<strong>" +
+      e(s.name) +
+      "<small>" +
+      e(s.roll) +
+      " · Cancelled</small></strong>"
+    : desk.personLink(s);
+const auditRole = (role) =>
+  '<span class="audit-user">' + ic("user", 14) + userName(role) + "</span>";
+const traceBadge = (z) =>
+  badge(
+    actionLabel(z.action),
+    z.action === "void" ? "bad" : z.action === "edit" ? "warn" : "good",
+  );
+function auditShort(z) {
+  const x = z.current;
+  if (x.kind === "payment") {
+    const balances = auditBalances.get(z.seq);
+    const amount =
+      z.action === "edit" && z.prior.amount !== x.amount
+        ? money(z.prior.amount) + " → " + money(x.amount)
+        : money(x.amount);
+    return (
+      '<strong class="audit-amount">' +
+      amount +
+      "</strong>" +
+      (balances
+        ? "<small>Balance after · " + money(balances.after) + "</small>"
+        : "")
+    );
+  }
+  if (z.prior && z.action !== "void" && z.action !== "restore") {
+    const changes = diff(z);
+    return (
+      changes
+        .slice(0, 2)
+        .map(
+          ([f, a, b]) =>
+            "<strong>" +
+            e(f) +
+            "</strong><small>" +
+            e(a) +
+            " → " +
+            e(b) +
+            "</small>",
+        )
+        .join("") +
+      (changes.length > 2
+        ? "<small>+" + (changes.length - 2) + " more changes</small>"
+        : "")
+    );
+  }
+  if (x.kind === "student" || x.kind === "plan") {
+    const charge = x.kind === "student" ? x.admission : x.amount;
+    return (
+      "<strong>" +
+      money(charge) +
+      "</strong><small>" +
+      (x.opening ? "Opening credit · " + money(x.opening) : "Fee charged") +
+      "</small>"
+    );
+  }
+  if (x.kind === "closing")
+    return (
+      "<strong>" + money(x.counted) + "</strong><small>Counted cash</small>"
+    );
+  if (x.amount != null)
+    return (
+      "<strong>" +
+      money(x.amount) +
+      "</strong><small>" +
+      e(x.method || readableKind[x.kind]) +
+      "</small>"
+    );
+  return e(x.state || x.course || readableKind[x.kind]);
+}
 function auditTable(list) {
   return table(
-    ["Time / actor", "Change", "Record", "Previous → New", "Reason", ""],
-    list.map((a) => [
-      time(a.at) + "<small>" + a.actor + " · #" + a.seq + "</small>",
-      badge(
-        actionLabel(a.action),
-        a.action === "void" ? "bad" : a.action === "edit" ? "warn" : "good",
-      ),
-      '<div class="viewer">' + e(labelOf(a.current)) + "</div>",
-      '<div class="viewer">' +
-        diff(a)
-          .slice(0, 3)
-          .map(([k, p, n]) => k + ": " + p + " → " + n)
-          .join("<br>") +
-        "</div>",
-      '<div class="viewer">' + e(a.reason) + "</div>",
-      history(a.current) +
-        (by(a.item)?.void && by(a.item).updated === a.current.updated
-          ? btn("restore", "Restore", "lite", a.item)
-          : ""),
-    ]),
+    ["Student / record", "Activity", "Amount / change", "Recorded by", ""],
+    list.map((z) => {
+      const x = z.current,
+        s = who(x),
+        payment = x.kind === "payment";
+      const title = payment
+        ? feeName(x) + " · " + x.receipt
+        : x.head || x.type || readableKind[x.kind];
+      const item = s
+        ? studentTag(s)
+        : "<strong>" +
+          e(x.name || x.course || readableKind[x.kind]) +
+          "</strong>";
+      const collector = by(x.id)?.collector || (!z.prior ? z.actor : null);
+      return [
+        item,
+        '<div class="audit-line">' +
+          traceBadge(z) +
+          "<b>" +
+          e(title) +
+          "</b></div>" +
+          (payment
+            ? "<small>" +
+              fmt(x.date) +
+              " · " +
+              e(x.method) +
+              (x.parts?.length
+                ? " · " + e(x.parts.map((t) => monthName(t.date)).join(", "))
+                : "") +
+              "</small>"
+            : "") +
+          (z.reason
+            ? '<small class="audit-reason">' + e(z.reason) + "</small>"
+            : ""),
+        auditShort(z),
+        auditRole(z.actor) +
+          "<small>" +
+          time(z.at) +
+          "</small>" +
+          (payment && z.prior && collector
+            ? "<small>Received by " + userName(collector) + "</small>"
+            : ""),
+        btn("history", "Details " + ic("right", 14), "soft mini", x.id) +
+          (by(z.item)?.void && by(z.item).updated === x.updated
+            ? btn("restore", "Restore", "lite", z.item)
+            : ""),
+      ];
+    }),
+    "No matching activity in the loaded history.",
+  );
+}
+function accountTotals(list) {
+  const payments = list.flatMap((x) => x.receipts.map((t) => t.p));
+  const total = sum(payments),
+    cash = sum(payments.filter((p) => p.method === "Cash"));
+  const collector = (role) => sum(payments.filter((p) => p.collector === role));
+  return (
+    '<div class="kpis audit-metrics">' +
+    desk.metric(
+      "Fees collected",
+      total,
+      payments.length +
+        (payments.length === 1 ? " receipt" : " receipts") +
+        " · " +
+        list.length +
+        (list.length === 1 ? " student" : " students"),
+      "wallet",
+      1,
+    ) +
+    desk.metric(
+      "Received by Admin",
+      collector("admin"),
+      "Cash and bank",
+      "user",
+      0,
+    ) +
+    desk.metric(
+      "Received by Accountant",
+      collector("accountant"),
+      "Cash and bank",
+      "people",
+      2,
+    ) +
+    desk.metric(
+      "Cash received",
+      cash,
+      "Bank · " + money(total - cash),
+      "bank",
+      4,
+    ) +
+    "</div>"
+  );
+}
+function collectionRows(list) {
+  return (
+    list
+      .map(
+        ({ person: s, received, total, paid, due, left, receipts }) => `
+ <article class="collection-entry">
+ <div class="collection-line">${studentTag(s)}<div class="collection-amount"><small>Paid on this date</small><strong>${money(received)}</strong></div>
+ <div><small>Total fees</small><b>${money(total)}</b></div><div><small>Paid to date</small><b>${money(paid)}</b></div>
+ <div><small>Due now</small><b class="${due ? "audit-due" : ""}">${money(due)}</b></div>
+ <div><small>Total left</small><b>${money(left)}</b></div></div>
+ <div class="collection-slips">${receipts
+   .map(
+     ({ p, head }) => `<div class="collection-slip">
+ <div><b>${e(head)}</b><small>${e(p.receipt)} · ${e(p.method)}</small></div>
+ <div><small>Installments</small>${e(receiptMonths(p).join(" / ") || "Oldest first")}</div>
+ <div><small>Received by</small>${auditRole(p.collector)}<small>${time(p.created)}</small></div>
+ <b class="audit-amount">${money(p.amount)}</b>
+ <div class="collection-buttons">${btn("receipt", "Receipt", "line mini", p.id)}${btn("history", "History", "soft mini", p.id)}</div></div>`,
+   )
+   .join("")}</div>
+ </article>`,
+      )
+      .join("") || '<div class="blank">No matching payments on this date.</div>'
   );
 }
 function trail() {
+  const date = auditDate || day();
+  const matches = (s) => s.toLowerCase().includes(search.trim().toLowerCase());
+  const daily = dailyCollections(b, date).filter((row) =>
+    matches(
+      [
+        row.person.name,
+        row.person.roll,
+        row.person.course,
+        row.person.batch,
+        ...row.receipts.map(({ p, head }) =>
+          [head, p.receipt, p.method].join(" "),
+        ),
+      ].join(" "),
+    ),
+  );
+  const activity = audit.filter((z) =>
+    matches(
+      [
+        labelOf(z.current),
+        z.actor,
+        z.action,
+        actionLabel(z.action),
+        z.reason,
+        time(z.at),
+        z.current.date,
+        z.current.method,
+      ].join(" "),
+    ),
+  );
+  const input =
+    '<input type="search" id="find" aria-label="Search history" placeholder="' +
+    (tab === 0
+      ? "Student, roll number, course or receipt"
+      : "Student, receipt, user or action") +
+    '" value="' +
+    e(search) +
+    '">';
   return (
+    '<div class="audit-page">' +
     heading(
-      "Activity & Audit",
-      "Pakistan time · Newest first · Cancelled entries stay recorded here",
-      btn("export", "Download loaded history", "lite"),
+      "Activity log",
+      "Collections, account changes and sign-ins · Pakistan time",
+      tab === 1
+        ? btn("export", ic("download", 16) + " Download loaded history", "line")
+        : "",
     ) +
-    tabs(["Financial & record activity", "Logins & printing"]) +
-    (tab
-      ? ""
-      : '<div class="tools"><input type="search" id="find" placeholder="Receipt, student, actor or action" value="' +
-        e(search) +
-        '">' +
-        badge(
-          audit.filter((x) => x.action === "edit").length + " edited",
-          "warn",
-        ) +
-        badge(
-          audit.filter((x) => x.action === "void").length + " cancelled",
-          "bad",
-        ) +
-        "<small>Within loaded history</small></div>") +
-    (tab
-      ? panel(
-          "Latest 100 account events",
-          table(
-            ["When", "Account", "Event"],
-            logs.map((l) => [time(l.at), l.role, l.event]),
-          ),
-        )
-      : panel(
-          "Record history",
-          auditTable(
-            audit.filter((z) =>
-              (
-                labelOf(z.current) +
-                " " +
-                z.actor +
-                " " +
-                z.action +
-                " " +
-                actionLabel(z.action) +
-                " " +
-                z.reason +
-                " " +
-                z.at
-              )
-                .toLowerCase()
-                .includes(search.toLowerCase()),
+    '<div class="audit-nav">' +
+    tabs(["Daily collections", "Record history", "Sign-ins & printing"]) +
+    "</div>" +
+    (tab === 0
+      ? '<div class="audit-filters">' +
+        input +
+        '<div class="audit-date">' +
+        btn("todayAudit", "Today", date === day() ? "soft" : "line") +
+        '<input type="date" aria-label="Collection date" data-filter="auditDate" value="' +
+        date +
+        '" max="' +
+        day() +
+        '"></div></div>' +
+        accountTotals(daily) +
+        '<div class="panel"><div class="collection-title"><h2>' +
+        (date === day() ? "Today’s collections" : fmt(date)) +
+        "</h2><small>Balances are current across all fees. Paid to date includes opening credits.</small></div>" +
+        collectionRows(daily) +
+        "</div>"
+      : tab === 1
+        ? '<div class="audit-filters">' +
+          input +
+          badge(
+            audit.filter((x) => x.action === "edit").length + " edited",
+            "warn",
+          ) +
+          badge(
+            audit.filter((x) => x.action === "void").length + " cancelled",
+            "bad",
+          ) +
+          "</div>" +
+          '<div class="audit-table">' +
+          panel(
+            "Record history",
+            auditTable(activity),
+            "<small>Newest first · " +
+              audit.length +
+              " loaded</small>" +
+              (audit.at(-1)?.seq > 1 ? btn("older", "Load older", "sm") : ""),
+          ) +
+          "</div>"
+        : panel(
+            "Latest 100 account events",
+            table(
+              ["When", "Account", "Event"],
+              logs.map((l) => [
+                time(l.at),
+                auditRole(l.role),
+                e(
+                  l.event.replace(/[a-f0-9-]{36}/gi, (id) =>
+                    by(id) ? labelOf(by(id)) : "Record",
+                  ),
+                ),
+              ]),
             ),
-          ),
-          audit.length && audit.length % 100 === 0
-            ? btn("older", "Load older", "sm")
-            : "",
-        )) +
-    "<p>Last monthly email accepted by Brevo: " +
+          )) +
+    "<small>Last monthly email accepted by Brevo · " +
     e(
       report
         ? report.month + " · " + time(report.sent)
         : "No delivery recorded",
     ) +
-    "</p>"
+    "</small></div>"
   );
 }
 const rules = {
@@ -1197,11 +1938,77 @@ const rules = {
   allowVoid: "Allow accountant to cancel entries (history is always kept)",
   payrollLock: "Only Admin may change existing salary records",
 };
+function sessionBackupPanel() {
+  const list = backupInfo.sessions || [];
+  return panel(
+    "Academic session backups",
+    '<div class="pad backup-details"><p>One encrypted file per batch, updated automatically when its records change. Includes students, fees, receipts and installment history across all programs. Shared expenses and payroll stay in the full backup.</p>' +
+      "<p>Open <strong>Recover Backup.cmd</strong> and choose the session’s S-number to review a read-only copy.</p>" +
+      "<details><summary>Session folder</summary><code>" +
+      e(backupInfo.sessionFolder) +
+      "</code></details></div>" +
+      table(
+        ["Academic session", "Students", "Last verified (PKT)", ""],
+        list.map((item) => [
+          "<strong>" +
+            e(item.batch) +
+            "</strong><small>" +
+            e(item.name) +
+            "</small>",
+          item.students,
+          time(item.at),
+          btn(
+            "sessionBackup",
+            ic("download", 16) + " Download session",
+            "lite",
+            item.batch,
+          ),
+        ]),
+        "Add a student with a batch to create the first session backup.",
+      ),
+    badge(
+      backupInfo.failed || backupInfo.sessionFailed
+        ? "Check backups"
+        : "Automatic",
+      backupInfo.failed || backupInfo.sessionFailed ? "bad" : "good",
+    ),
+  );
+}
+function backupPanel() {
+  if (!backupInfo) return "";
+  const { at, version: saved, folder, keyPath, failed } = backupInfo;
+  const state = failed
+    ? badge("Backup failed", "bad")
+    : saved === version
+      ? badge("Verified", "good")
+      : badge("Behind", "warn");
+  return panel(
+    "Backup & recovery",
+    '<div class="pad backup-details"><div class="row wrap">' +
+      state +
+      "<strong>" +
+      (at
+        ? "Last verified " + time(at) + " PKT · Ledger " + saved
+        : "No verified copy yet") +
+      "</strong></div>" +
+      "<p>Each ledger save creates an encrypted backup on this computer. Keep a recent .bak file on a separate device and keep the key somewhere else. Both are needed for recovery.</p>" +
+      "<details><summary>Where are my files? How do I recover?</summary>" +
+      "<p>Backup folder<br><code>" +
+      e(folder) +
+      "</code></p><p>Recovery key<br><code>" +
+      e(keyPath) +
+      "</code></p>" +
+      "<p>Open Recover Backup.cmd in the project folder. Choose a backup by date or paste the path to a downloaded file. Check the last receipt and outstanding balances in the separate copy before using it.</p></details></div>",
+    btn("backup", "Download encrypted backup", "primary"),
+  );
+}
 function settings() {
   const cfg = by("settings") || defaults,
     user = by("access-accountant") || { enabled: true };
   return (
     heading("Access & audit controls", "Only Admin can update these rules.") +
+    backupPanel() +
+    (backupInfo?.sessionFolder ? sessionBackupPanel() : "") +
     panel(
       "Accountant access",
       table(
@@ -1284,10 +2091,17 @@ function editor(kind, x = {}, opts = {}) {
       select("course", "Program", courses, courses[page - 4] || course) +
       field(
         "batch",
-        "Batch",
+        "Batch (academic session)",
         "text",
         batch || day().slice(0, 4) + "–" + (Number(day().slice(0, 4)) + 2),
+        false,
+        old
+          ? "readonly"
+          : 'list="batchNames" maxlength="20" placeholder="Sep 2026–28"',
       ) +
+      '<datalist id="batchNames">' +
+      opt([...new Set(b.students.map((s) => s.batch))]) +
+      "</datalist>" +
       year() +
       date("Admission date") +
       field("admission", "Admission fee (PKR)", "number", 0) +
@@ -1372,7 +2186,7 @@ function editor(kind, x = {}, opts = {}) {
       (!old
         ? '<div id="allocation" class="full" aria-live="polite"></div>'
         : "") +
-      select("method", "Received by", ["Cash", "Bank"]) +
+      select("method", "Payment method", ["Cash", "Bank"]) +
       note();
   } else if (kind === "salary") {
     title = "Staff salary";
@@ -1580,6 +2394,7 @@ document.addEventListener("change", (ev) => {
   if (!k) return;
   if (k === "month" && v) month = v;
   if (k === "closingDate" && v && v <= day()) closingDate = v;
+  if (k === "auditDate") auditDate = v && v < day() ? v : "";
   if (k === "course") course = v;
   if (k === "batch") batch = v;
   if (k === "yr") yr = v;
@@ -1611,8 +2426,36 @@ async function click(a, k) {
   }
   if (!session) return;
 
+  if (a === "dailyActivity" && admin) {
+    return click("page", "1");
+  }
   if (a === "menu") {
     document.body.classList.toggle("drawer");
+    return;
+  }
+  if ((a === "backup" || a === "sessionBackup") && admin && backupInfo) {
+    const r = await fetch("/api/backup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(a === "sessionBackup" ? { batch: k } : {}),
+    });
+    if (r.status === 401) {
+      exit();
+      return;
+    }
+    if (!r.ok || r.headers.get("content-type") !== "application/octet-stream") {
+      await sync(true);
+      throw Error("Backup failed. Check storage and the recovery key.");
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await r.blob());
+    link.download =
+      r.headers.get("content-disposition")?.match(/filename="([^"]+)"/)?.[1] ||
+      "jinnah-" + today + ".bak";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    await sync(true);
+    flash("Backup verified. Keep the recovery key separate.");
     return;
   }
   if (a === "collect" || a === "findStudent" || a === "printPick")
@@ -1660,8 +2503,24 @@ async function click(a, k) {
   if (a === "allpayments")
     return modal(
       "Payment history",
-      '<div class="importList">' + desk.recent(b, true) + "</div>",
+      '<div class="importList">' + desk.recent(b, true, admin) + "</div>",
     );
+  if (a === "reportPdf" && admin && !archiveBatch) {
+    const res = await fetch("/api/report?month=" + encodeURIComponent(month), {
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      if (res.status === 401) exit();
+      throw Error("Could not build statement. Check the month and sign-in.");
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = "Jinnah-Accounts-" + month + ".pdf";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+    flash("Monthly PDF includes all batches for " + month);
+    return;
+  }
   if (a === "csv" && admin) {
     const months = Array.from({ length: 6 }, (_, i) => delta(month, i - 5));
     desk.exportReport(
@@ -1703,29 +2562,27 @@ async function click(a, k) {
     if (page === 9) month = day().slice(0, 7);
     search = batch = yr = course = "";
     tab = 0;
-    if (page === 1) await loadAudit();
+    if (page === 1 && admin) {
+      auditDate = "";
+      return sync(true);
+    }
   } else if (a === "month") {
     month = k;
     range = "Month";
-  } else if (a === "tab") tab = +k;
-  else if (a === "older") await loadAudit(audit.at(-1).seq);
+  } else if (a === "todayAudit") {
+    auditDate = "";
+    search = "";
+  } else if (a === "tab") {
+    tab = +k;
+    if (page === 1) search = "";
+  } else if (a === "older") await loadAudit(audit.at(-1).seq);
   else if (a === "ledger") return ledger(k);
   else if (a === "receipt") return receipt(x);
   else if (a === "printReceipt") {
     const z = bill(x.bill);
+    const copies = $("#receiptCopies").value;
     await api("print", { id: x.id, version });
-    paper(
-      z.person,
-      "Receipt " + x.receipt,
-      [
-        x.date + " · " + z.head + " · Year " + z.year,
-        "Received " + money(x.amount) + " by " + x.method,
-        ...receiptMonths(x),
-        "Recorded by " + x.actor,
-        x.note,
-      ],
-      ["Payment receipt"],
-    );
+    printPayment(x, z, copies);
     return;
   } else if (a === "print") {
     const [key, i] = k.split("|"),
@@ -1791,21 +2648,8 @@ async function click(a, k) {
       (d) => save(a, k, {}, d.reason),
       a === "void" ? "Confirm cancel" : "Confirm restore",
     );
-  } else if (a === "history") {
-    const result = await api("audit?item=" + encodeURIComponent(k));
-    if (!session) return;
-    return modal(
-      "Change history",
-      result.events
-        .map((z) =>
-          panel(
-            "#" + z.seq + " · " + actionLabel(z.action) + " · " + z.actor,
-            `<div class="pad">${time(z.at)}<p>${e(z.reason)}</p></div>` +
-              table(["Field", "Previous", "New"], diff(z)),
-          ),
-        )
-        .join(""),
-    );
+  } else if (a === "history" && admin) {
+    return showHistory(k);
   } else if (a === "export") {
     const link = document.createElement("a");
     link.href = URL.createObjectURL(
