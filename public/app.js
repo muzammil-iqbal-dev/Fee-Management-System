@@ -125,6 +125,11 @@ let role,
   id = "",
   version = 0,
   lastSyncDay,
+  me = null,
+  staffList = [],
+  pageNum = 1,
+  pagedStudents = null,
+  searchTimer = null,
   rows = [],
   b,
   session = false,
@@ -186,6 +191,10 @@ function exit() {
   version = 0;
   session = false;
   role = "admin";
+  me = null;
+  staffList = [];
+  pageNum = 1;
+  pagedStudents = null;
   document.body.classList.remove("drawer");
   pendingFilter = "All";
   closingDate = day();
@@ -198,16 +207,24 @@ function sign() {
   desk.bindPin();
 }
 async function api(path, data) {
-  const r = await fetch(
-    "/api/" + path,
-    data
-      ? {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        }
-      : { cache: "no-store" },
-  );
+  const init = data
+    ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      }
+    : { cache: "no-store" };
+  let r;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      r = await fetch("/api/" + path, init);
+      break;
+    } catch (err) {
+      if (attempt === 2)
+        throw Error("Connection failed. Check internet and try again.");
+      await new Promise((res) => setTimeout(res, 350));
+    }
+  }
   if (r.status === 401 && session) exit();
   if (!r.headers.get("content-type")?.includes("application/json"))
     throw Error("Reload to verify your account.");
@@ -237,6 +254,7 @@ async function sync(force = false) {
   lastSyncDay = currentDay;
   if (!session) {
     role = state.role;
+    me = state.user || null;
     admin = role === "admin";
     session = true;
     expiryTimer = setTimeout(() => {
@@ -252,6 +270,15 @@ async function sync(force = false) {
       if (!document.hidden && !busy && !dlg.open)
         sync().catch((err) => flash(err.message));
     }, 30000);
+    if (me?.must_change) setTimeout(() => openPasswordModal(true), 100);
+  } else if (state.user) {
+    me = state.user;
+  }
+  if (admin && page === 2) {
+    staffList = (await api("users")).users;
+  }
+  if (page === 3 || page === 10) {
+    await loadStudentsPage();
   }
   version = state.version;
   backupInfo = state.backup;
@@ -267,6 +294,26 @@ async function sync(force = false) {
   if (!b.students.some((x) => x.id === id)) id = b.students[0]?.id || "";
   if (page === 1) await loadAudit();
   if (session) render();
+}
+async function loadStudentsPage() {
+  const qs = new URLSearchParams({
+    page: String(pageNum),
+    limit: "50",
+    course,
+    batch,
+    yr,
+    q: search,
+  });
+  pagedStudents = await api("students?" + qs.toString());
+  if (pageNum > pagedStudents.pages) {
+    pageNum = pagedStudents.pages;
+  }
+}
+function pagerHtml() {
+  if (!pagedStudents || pagedStudents.total <= pagedStudents.limit) return "";
+  const start = (pagedStudents.page - 1) * pagedStudents.limit + 1;
+  const end = Math.min(pagedStudents.total, pagedStudents.page * pagedStudents.limit);
+  return `<div class="tools between" style="padding:12px 16px;border-top:1px solid var(--line)"><small>Showing ${start}–${end} of ${pagedStudents.total} students (Page ${pagedStudents.page} of ${pagedStudents.pages})</small><div>${pagedStudents.page > 1 ? btn("prevPage", "Previous", "sm") : ""}${pagedStudents.page < pagedStudents.pages ? btn("nextPage", "Next", "sm primary") : ""}</div></div>`;
 }
 // The last editor is not necessarily the person who took the payment.
 // Resolve legacy corrected receipts from their original immutable journal row.
@@ -539,10 +586,13 @@ function render() {
     '<div class="panel">' +
     desk.studentRows(
       b,
-      (s) => find(s, course) && (!yr || s.year === yr),
+      page === 10 && pagedStudents
+        ? (s) => pagedStudents.students.some((ps) => ps.id === s.id)
+        : (s) => find(s, course) && (!yr || s.year === yr),
       pendingFilter,
       page === 11,
     ) +
+    (page === 10 ? pagerHtml() : "") +
     "</div>";
   const views = [
     () => desk.home(b, admin, period),
@@ -578,6 +628,7 @@ function render() {
     admin,
     b,
     recovered + warning + views[page](),
+    me,
   );
   archiveControls(app);
   if (page === 0) desk.drawChart(b, period);
@@ -790,7 +841,10 @@ function admissions() {
   }
   const list = b.bills.filter(
     (x) =>
-      x.kind === "student" && find(x, course) && (!yr || yr === x.person.year),
+      x.kind === "student" &&
+      (pagedStudents
+        ? pagedStudents.students.some((ps) => ps.id === x.student)
+        : find(x, course) && (!yr || yr === x.person.year)),
   );
   return (
     heading(
@@ -839,6 +893,7 @@ function admissions() {
           ]),
           "Use New admission to register a student, or check your filters.",
         ) +
+        pagerHtml() +
         "</div>",
     )
   );
@@ -1219,7 +1274,7 @@ function ledger(k) {
     p = b.payments.filter((x) => bs.some((a) => a.id === x.bill));
   modal(
     s.name + " · " + s.roll,
-    `<p>${e(s.father)} · ${e(s.phone)} · ${s.course} · ${e(s.batch)} · Year ${s.year} · ${s.status}</p><div class="tools">${controls(s)}${btn("studentChallans", "Challans", "lite", s.id)}</div><div class="grid">${card("Paid to date", money(sum(bs, "paid")), bs.some((a) => a.opening) ? "Includes opening amounts" : "")}${card("Total left", money(sum(bs, "left")))}${card("Due now", money(bs.reduce((n, a) => n + due(a), 0)))}</div>` +
+    `<p>${e(s.father)} · ${e(s.phone)} · ${s.course} · ${e(s.batch)} · Year ${s.year} · ${s.status}</p><div class="tools">${controls(s)}${btn("studentChallans", "Challans", "lite", s.id)}${admin && !archiveBatch ? btn("deleteStudent", "Delete permanently", "danger", s.id) : ""}</div><div class="grid">${card("Paid to date", money(sum(bs, "paid")), bs.some((a) => a.opening) ? "Includes opening amounts" : "")}${card("Total left", money(sum(bs, "left")))}${card("Due now", money(bs.reduce((n, a) => n + due(a), 0)))}</div>` +
       panel(
         "Fees",
         table(
@@ -2002,26 +2057,60 @@ function backupPanel() {
     btn("backup", "Download encrypted backup", "primary"),
   );
 }
+function openPasswordModal(forced = false) {
+  modal(
+    forced ? "Set your new password" : "Change password",
+    `<p class="muted">${forced ? "Please set a personal password before continuing." : "Update your login password."}</p>` +
+      `<label>Current password<input required type="password" name="current" minlength="6" autocomplete="current-password"></label>` +
+      `<label>New password<input required type="password" name="next" minlength="6" maxlength="128" autocomplete="new-password"></label>` +
+      `<label>Confirm new password<input required type="password" name="confirm" minlength="6" maxlength="128" autocomplete="new-password"></label>`,
+    async (d) => {
+      if (d.next !== d.confirm) throw Error("New passwords do not match");
+      await api("password", { current: d.current, next: d.next });
+      if (me) me.must_change = false;
+      dlg.close();
+      flash("Password updated");
+    },
+    "Save password",
+  );
+}
 function settings() {
   const cfg = by("settings") || defaults,
     user = by("access-accountant") || { enabled: true };
   return (
-    heading("Access & audit controls", "Only Admin can update these rules.") +
+    heading("Access & audit controls", "Only Admin can manage staff accounts and rules.") +
     backupPanel() +
     (backupInfo?.sessionFolder ? sessionBackupPanel() : "") +
     panel(
-      "Accountant access",
+      "Staff & accounts",
       table(
-        ["Username", "Role", "Access", ""],
+        ["Name", "Email", "Role", "Status", "Actions"],
+        staffList.map((u) => [
+          e(u.name) + (u.must_change ? "<small>Must change password</small>" : ""),
+          e(u.email),
+          badge(u.role === "admin" ? "Admin" : "Accountant", u.role === "admin" ? "good" : ""),
+          badge(u.enabled ? "Active" : "Disabled", u.enabled ? "good" : "bad"),
+          (me && u.id === me.id
+            ? badge("You")
+            : btn("toggleStaff", u.enabled ? "Disable" : "Enable", u.enabled ? "danger sm" : "lite sm", u.id + "|" + (u.enabled ? 0 : 1))) +
+            btn("resetStaff", "Reset password", "sm", u.id),
+        ]),
+        "No staff accounts yet.",
+      ),
+      btn("addStaff", "+ Add Staff", "primary sm"),
+    ) +
+    panel(
+      "Global accountant switch",
+      table(
+        ["Role", "Access", ""],
         [
           [
-            "accountant",
-            "College ledgers",
+            "All Accountants",
             badge(
               user.enabled ? "Active" : "Paused",
               user.enabled ? "good" : "bad",
             ),
-            btn("access", "Reset PIN or change access", "lite"),
+            btn("access", "Pause / resume accountant access", "lite"),
           ],
         ],
       ),
@@ -2347,11 +2436,13 @@ document.addEventListener("submit", async (ev) => {
   try {
     if (form.id === "login") {
       try {
-        await api("login", { role, pin: values.pin });
+        await api("login", {
+          email: values.email,
+          password: values.password,
+        });
       } catch (err) {
-        form.elements.pin.value = "";
-        form.elements.pin.oninput();
-        form.elements.pin.focus();
+        form.elements.password.value = "";
+        form.elements.password.focus();
         throw err;
       }
       await sync(true);
@@ -2381,6 +2472,20 @@ document.addEventListener("input", (ev) => {
     closingAmounts();
   if (ev.target.id === "find") {
     search = ev.target.value;
+    pageNum = 1;
+    if (page === 3 || page === 10) {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(async () => {
+        await loadStudentsPage();
+        render();
+        const el = $("#find");
+        if (el) {
+          el.focus();
+          el.setSelectionRange(search.length, search.length);
+        }
+      }, 220);
+      return;
+    }
     render();
     $("#find").focus();
     $("#find").setSelectionRange(search.length, search.length);
@@ -2395,11 +2500,24 @@ document.addEventListener("change", (ev) => {
   if (k === "month" && v) month = v;
   if (k === "closingDate" && v && v <= day()) closingDate = v;
   if (k === "auditDate") auditDate = v && v < day() ? v : "";
-  if (k === "course") course = v;
-  if (k === "batch") batch = v;
-  if (k === "yr") yr = v;
+  if (k === "course") {
+    course = v;
+    pageNum = 1;
+  }
+  if (k === "batch") {
+    batch = v;
+    pageNum = 1;
+  }
+  if (k === "yr") {
+    yr = v;
+    pageNum = 1;
+  }
   if (k === "range") range = v;
   if (k === "id") id = v;
+  if ((page === 3 || page === 10) && ["course", "batch", "yr"].includes(k)) {
+    loadStudentsPage().then(() => render());
+    return;
+  }
   render();
 });
 async function click(a, k) {
@@ -2562,9 +2680,23 @@ async function click(a, k) {
     if (page === 9) month = day().slice(0, 7);
     search = batch = yr = course = "";
     tab = 0;
-    if (page === 1 && admin) {
-      auditDate = "";
+    pageNum = 1;
+    if ((page === 1 || page === 2 || page === 3 || page === 10) && admin) {
+      if (page === 1) auditDate = "";
       return sync(true);
+    }
+    if (page === 3 || page === 10) {
+      await loadStudentsPage();
+    }
+  } else if (a === "prevPage") {
+    if (pageNum > 1) {
+      pageNum--;
+      await loadStudentsPage();
+    }
+  } else if (a === "nextPage") {
+    if (pagedStudents && pageNum < pagedStudents.pages) {
+      pageNum++;
+      await loadStudentsPage();
     }
   } else if (a === "month") {
     month = k;
@@ -2630,11 +2762,67 @@ async function click(a, k) {
   } else if (a === "track") {
     const [student, type] = k.split("|");
     return editor("track", {}, { student, type });
+  } else if (a === "changePass") {
+    return openPasswordModal(false);
+  } else if (a === "addStaff") {
+    return modal(
+      "Add staff account",
+      `<label>Full name<input required name="name" minlength="2" maxlength="60" placeholder="e.g. Ali Raza"></label>` +
+        `<label>Email<input required type="email" name="email" placeholder="ali@example.com"></label>` +
+        `<label>Role<select name="role"><option value="accountant">Accountant</option><option value="admin">Admin</option></select></label>` +
+        `<label>Temporary password<input required type="password" name="password" minlength="6" maxlength="128" placeholder="At least 6 characters"></label>` +
+        `<div class="hint">They will be asked to set their own password on first sign-in.</div>`,
+      async (d) => {
+        await api("users", { action: "create", ...d });
+        dlg.close();
+        staffList = (await api("users")).users;
+        flash("Staff account created");
+        render();
+      },
+      "Create account",
+    );
+  } else if (a === "toggleStaff") {
+    const [uid, enabled] = k.split("|");
+    await api("users", { action: "toggle", id: uid, enabled: enabled === "1" });
+    staffList = (await api("users")).users;
+    flash(enabled === "1" ? "Account enabled" : "Account disabled");
+  } else if (a === "resetStaff") {
+    const u = staffList.find((z) => z.id === k);
+    return modal(
+      "Reset staff password",
+      `<p><strong>${e(u?.name)}</strong> (${e(u?.email)})</p><label>New temporary password<input required type="password" name="password" minlength="6" maxlength="128"></label>`,
+      async (d) => {
+        await api("users", { action: "reset", id: k, password: d.password });
+        dlg.close();
+        staffList = (await api("users")).users;
+        flash("Temporary password set");
+        render();
+      },
+      "Reset password",
+    );
   } else if (a === "access")
     return editor("access", by("access-accountant") || {});
   else if (["expense", "category", "salary"].includes(a))
     return editor(a, {}, { category: k });
   else if (a === "edit") return editor(x.kind, x);
+  else if (a === "deleteStudent") {
+    return modal(
+      "Permanently delete student",
+      `<p><strong>${e(x.name)}</strong> (${e(x.roll)})</p><div class="hint">This will permanently remove the student, all their fee plans, receipts, and tracking records from the database and UI. This cannot be undone.</div>`,
+      async () => {
+        const res = await api("delete-student", { id: k });
+        for (const delId of res.deleted || []) records.delete(delId);
+        rows = [...records.values()].filter((z) => !z.void);
+        b = books(rows);
+        if (!b.students.some((z) => z.id === id)) id = b.students[0]?.id || "";
+        if (page === 3 || page === 10) await loadStudentsPage();
+        dlg.close();
+        flash("Student permanently deleted");
+        render();
+      },
+      "Delete permanently",
+    );
+  }
   else if (a === "void" || a === "restore") {
     return modal(
       a === "void" ? "Cancel entry" : "Restore cancelled entry",

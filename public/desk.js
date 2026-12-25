@@ -212,49 +212,39 @@ function campus() {
  </svg>`;
 }
 export function signScreen(role, local) {
-  const staff = role === "accountant";
   return `<div class="sign"><section class="login"><div class="intro">
  <div class="brand">${logo}<div><strong>Jinnah Institute</strong><small>Medical Sciences · Sheikhupura</small></div></div>
  <div class="welcome"><div class="eyebrow">Accounts office</div><h1>Fees &amp; accounts</h1><p>Student records, collections and daily closing in one place.</p></div>
  ${campus()}</div>
- <form id="login" class="${staff ? "staff" : ""}">
- <div class="loginMark">${logo}</div><h2>Welcome back</h2><p>Choose your account to sign in.</p>
- <div class="rolePick" role="group" aria-label="Account">${["admin", "accountant"].map((k) => `<button type="button" data-a="role" data-id="${k}" aria-pressed="${k === role}">${ic(k === "admin" ? "settings" : "wallet", 17)} ${k === "admin" ? "Admin" : "Accountant"}</button>`).join("")}</div>
- <input type="hidden" name="username" autocomplete="username" value="${role}">
- <label for="code">6-digit PIN</label>
- <div class="pinbox">${lock}<input required id="code" type="password" autocomplete="current-password" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="••••••" aria-describedby="loginError"><button type="button" class="square" id="reveal" aria-label="Show PIN" aria-pressed="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/></svg></button></div>
- <div class="pinSteps" aria-hidden="true">${"<i></i>".repeat(6)}</div>
+ <form id="login">
+ <div class="loginMark">${logo}</div><h2>Welcome back</h2><p>Enter your email and password to sign in.</p>
+ <label for="loginEmail">Email</label>
+ <div class="pinbox" style="margin-bottom:14px">${ic("user", 19)}<input required id="loginEmail" type="email" autocomplete="email" name="email" placeholder="name@example.com"></div>
+ <label for="code">Password</label>
+ <div class="pinbox">${lock}<input required id="code" type="password" autocomplete="current-password" name="password" minlength="6" maxlength="128" placeholder="••••••" aria-describedby="loginError"><button type="button" class="square" id="reveal" aria-label="Show password" aria-pressed="false"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 12q10-16 20 0-10 16-20 0Z"/><circle cx="12" cy="12" r="3"/><path class="slash" d="M3 3l18 18"/></svg></button></div>
  <div class="error" id="loginError" role="alert"></div>
  <button class="primary signButton" type="submit"><span>Sign in</span> ${ic("right", 19)}</button>
- <div class="loginFoot">${local ? "Local preview · Sample data only" : "Use your verified institute email and PIN."}</div></form></section></div>`;
+ <div class="loginFoot">${local ? "Local preview · Sample data only" : "Sign in with your institute account."}</div></form></section></div>`;
 }
 export function bindPin() {
   const f = document.querySelector("#login"),
-    pin = f.elements.pin,
+    pwd = f.elements.password,
     eye = f.querySelector("#reveal");
   function toggle(show) {
-    pin.type = show ? "text" : "password";
+    pwd.type = show ? "text" : "password";
     eye.setAttribute("aria-pressed", show);
-    eye.setAttribute("aria-label", show ? "Hide PIN" : "Show PIN");
+    eye.setAttribute("aria-label", show ? "Hide password" : "Show password");
   }
   eye.onclick = () => {
-    toggle(pin.type === "password");
-    pin.focus();
+    toggle(pwd.type === "password");
+    pwd.focus();
   };
-  pin.oninput = () => {
-    pin.value = pin.value.replace(/[^0-9]/g, "").slice(0, 6);
-    f.querySelectorAll(".pinSteps i").forEach((el, i) =>
-      el.classList.toggle("filled", i < pin.value.length),
-    );
+  pwd.oninput = () => {
     f.querySelector(".error").textContent = "";
   };
-  f.addEventListener("focusout", (ev) => {
-    if (!f.querySelector(".pinbox").contains(ev.relatedTarget)) toggle(false);
-  });
-  pin.oninput();
 }
 
-export function layout(page, admin, book, body) {
+export function layout(page, admin, book, body, me = null) {
   const navList = [
     [0, "Dashboard", "grid"],
     [10, "Students", "people"],
@@ -295,7 +285,8 @@ export function layout(page, admin, book, body) {
   return `<div id="shade"></div><nav class="side" id="side"><div class="brand">${logo}<div><strong>Jinnah Institute</strong><small>Fees Management</small></div><button id="mobileClose" data-a="menu" aria-label="Close menu">${ic("close")}</button></div>${nav}<div class="bottom">${btn("refresh", ic("log") + "Refresh", "", "")}<div class="demoInfo"><i class="dot"></i>${location.hostname === "127.0.0.1" ? "Local preview" : "Signed in"} · PKR</div></div></nav>
  <div class="topbar"><button id="menu" class="square" data-a="menu" aria-label="Open menu">${ic("menu")}</button>
  <div id="global" class="search">${ic("find", 19)}<input id="q" type="search" autocomplete="off" aria-label="Search students" placeholder="Search by name or roll number"><kbd>/</kbd><div id="matches"></div></div>
- <div class="user"><span class="avatar">${admin ? "AD" : "AC"}</span><strong>${admin ? "Admin" : "Accountant"}</strong></div>
+ <div class="user"><span class="avatar">${esc((me?.name || (admin ? "AD" : "AC")).slice(0, 2).toUpperCase())}</span><strong>${esc(me?.name || (admin ? "Admin" : "Accountant"))}</strong></div>
+ ${me ? btn("changePass", "Password", "", "line") : ""}
  ${btn("logout", ic("exit", 17) + "Sign out", "", "line")}</div><main>${body}</main>`;
 }
 export const matched = (s, q) =>

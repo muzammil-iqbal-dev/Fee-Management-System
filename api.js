@@ -20,6 +20,24 @@ async function pinHash(env, role, pin) {
   );
   return hex(await crypto.subtle.sign("HMAC", key, bytes(role + "|" + pin)));
 }
+async function hashPassword(env, password, salt = hex(crypto.getRandomValues(new Uint8Array(16)))) {
+  check(env.PEPPER?.length >= 32, "Authentication is not configured", 503);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    bytes(env.PEPPER),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = hex(await crypto.subtle.sign("HMAC", key, bytes(salt + "|" + password)));
+  return salt + "$" + mac;
+}
+async function verifyPassword(env, password, stored) {
+  const [salt] = String(stored || "").split("$");
+  if (!salt) return false;
+  const given = await hashPassword(env, password, salt);
+  return (await digest(stored)) === (await digest(given));
+}
 const response = (data, status = 200, h = {}) =>
   Response.json(data, {
     status,
@@ -80,6 +98,113 @@ export async function api(req, env, identity) {
         (url.protocol === "https:" ? "; Secure" : ""),
     });
     if (path === "login" && post) {
+      if (typeof body.email === "string") {
+        const email = body.email.trim().toLowerCase(),
+          password = body.password;
+        check(
+          /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
+          "Enter a valid email address",
+        );
+        check(
+          typeof password === "string" &&
+            password.length >= 6 &&
+            password.length <= 128,
+          "Enter a password (at least 6 characters)",
+        );
+        const existingCount = (await first("SELECT count(*) AS n FROM users"))?.n || 0;
+        if (existingCount === 0) {
+          const seedAdminEmail = (env.ADMIN_EMAIL || "admin@jinnah.local")
+            .trim()
+            .toLowerCase();
+          const seedAdminPass = env.ADMIN_PIN || "849684";
+          const seedBatch = [
+            q(
+              "INSERT INTO users(id,name,email,role,password_hash,must_change,enabled,generation,created_at) VALUES(?,?,?,?,?,0,1,?,?)",
+              crypto.randomUUID(),
+              "Admin",
+              seedAdminEmail,
+              "admin",
+              await hashPassword(env, seedAdminPass),
+              crypto.randomUUID(),
+              at,
+            ),
+          ];
+          if (env.ACCOUNTANT_EMAIL && env.ACCOUNTANT_PIN) {
+            seedBatch.push(
+              q(
+                "INSERT INTO users(id,name,email,role,password_hash,must_change,enabled,generation,created_at) VALUES(?,?,?,?,?,0,1,?,?)",
+                crypto.randomUUID(),
+                "Accountant",
+                env.ACCOUNTANT_EMAIL.trim().toLowerCase(),
+                "accountant",
+                await hashPassword(env, env.ACCOUNTANT_PIN),
+                crypto.randomUUID(),
+                at,
+              ),
+            );
+          }
+          await db.batch(seedBatch);
+        }
+        const key = "user:" + email;
+        const limit = await first(
+          "INSERT INTO throttle VALUES(?,?,1) ON CONFLICT(name) DO UPDATE SET hits=CASE WHEN until_ms<=? THEN 1 ELSE hits+1 END,until_ms=CASE WHEN until_ms<=? THEN excluded.until_ms ELSE until_ms END RETURNING hits",
+          key,
+          now + 900000,
+          now,
+          now,
+        );
+        check(limit.hits <= 5, "Too many attempts. Try after 15 minutes.", 429);
+        const user = await first(
+          "SELECT * FROM users WHERE lower(email)=?",
+          email,
+        );
+        const ok =
+          user &&
+          user.enabled &&
+          (await verifyPassword(env, password, user.password_hash));
+        if (!ok) {
+          await log(email, "Login rejected").run();
+          check(false, "Invalid email or password", 401);
+        }
+        check(
+          !env.archiveBatch || user.role === "admin",
+          "Session archive is Admin only",
+          403,
+        );
+        if (user.role === "accountant") {
+          const accInfo = await profile("accountant");
+          check(accInfo.enabled, "Accountant access is currently paused", 403);
+        }
+        const token = crypto.randomUUID() + crypto.randomUUID();
+        const ttl = 604800; // 7 days
+        await db.batch([
+          q("DELETE FROM throttle WHERE name=?", key),
+          q("DELETE FROM sessions WHERE expiry<=?", now),
+          q(
+            "INSERT INTO sessions(token,role,expiry,generation,user_id) VALUES(?,?,?,?,?)",
+            await digest(token),
+            user.role,
+            now + ttl * 1000,
+            user.generation,
+            user.id,
+          ),
+          log(user.name, "Signed in (" + user.email + ")"),
+        ]);
+        return response(
+          {
+            role: user.role,
+            user: {
+              id: user.id,
+              name: user.name,
+              email: user.email,
+              role: user.role,
+              must_change: !!user.must_change,
+            },
+          },
+          200,
+          cookie(token, ttl),
+        );
+      }
       const { role, pin } = body;
       check(
         !env.archiveBatch || role === "admin",
@@ -162,17 +287,136 @@ export async function api(req, env, identity) {
     const role = session.role,
       admin = role === "admin",
       access = await profile(role);
-    check(
-      access.enabled && session.generation === access.generation,
-      "Session revoked",
-      401,
-    );
+    const authUser = session.user_id
+      ? await first("SELECT * FROM users WHERE id=?", session.user_id)
+      : null;
+    const actor = authUser ? authUser.name : role;
+    if (session.user_id) {
+      check(
+        authUser &&
+          authUser.enabled &&
+          session.generation === authUser.generation &&
+          (admin || access.enabled),
+        "Session revoked",
+        401,
+      );
+    } else {
+      check(
+        access.enabled && session.generation === access.generation,
+        "Session revoked",
+        401,
+      );
+    }
     if (path === "logout" && post) {
       await db.batch([
         q("DELETE FROM sessions WHERE token=?", token),
-        log(role, "Signed out"),
+        log(actor, "Signed out"),
       ]);
       return response({}, 200, cookie("", 0));
+    }
+    if (path === "password" && post) {
+      check(authUser, "User account required", 400);
+      const { current, next } = body;
+      check(
+        typeof current === "string" &&
+          typeof next === "string" &&
+          next.length >= 6 &&
+          next.length <= 128,
+        "New password must be at least 6 characters",
+      );
+      check(
+        await verifyPassword(env, current, authUser.password_hash),
+        "Current password is incorrect",
+        403,
+      );
+      await db.batch([
+        q(
+          "UPDATE users SET password_hash=?, must_change=0 WHERE id=?",
+          await hashPassword(env, next),
+          authUser.id,
+        ),
+        log(authUser.name, "Changed password"),
+      ]);
+      return response({ ok: true });
+    }
+    if (path === "users") {
+      check(admin && !env.archiveBatch, "Admin access required", 403);
+      if (!post) {
+        const users = await all(
+          "SELECT id,name,email,role,must_change,enabled,created_at FROM users ORDER BY created_at ASC",
+        );
+        return response({ users });
+      }
+      const { action } = body;
+      if (action === "create") {
+        const name = String(body.name || "").trim(),
+          email = String(body.email || "").trim().toLowerCase(),
+          uRole = body.role,
+          password = body.password;
+        check(name.length >= 2 && name.length <= 60, "Enter staff name (2–60 chars)");
+        check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), "Enter a valid email address");
+        check(["admin", "accountant"].includes(uRole), "Select Admin or Accountant");
+        check(
+          typeof password === "string" && password.length >= 6 && password.length <= 128,
+          "Temporary password must be at least 6 characters",
+        );
+        const dup = await first("SELECT 1 FROM users WHERE lower(email)=?", email);
+        check(!dup, "An account with this email already exists");
+        const uid = crypto.randomUUID();
+        await db.batch([
+          q(
+            "INSERT INTO users(id,name,email,role,password_hash,must_change,enabled,generation,created_at) VALUES(?,?,?,?,?,1,1,?,?)",
+            uid,
+            name,
+            email,
+            uRole,
+            await hashPassword(env, password),
+            crypto.randomUUID(),
+            at,
+          ),
+          log(actor, "Added " + uRole + " · " + name + " (" + email + ")"),
+        ]);
+        return response({ ok: true, id: uid });
+      }
+      if (action === "toggle") {
+        const target = await first("SELECT * FROM users WHERE id=?", String(body.id || ""));
+        check(target, "User not found", 404);
+        check(!authUser || target.id !== authUser.id, "Cannot disable your own account");
+        const nextEnabled = body.enabled ? 1 : 0;
+        const stmts = [
+          q(
+            "UPDATE users SET enabled=?, generation=? WHERE id=?",
+            nextEnabled,
+            nextEnabled ? target.generation : crypto.randomUUID(),
+            target.id,
+          ),
+          log(actor, (nextEnabled ? "Enabled " : "Disabled ") + target.name + " (" + target.email + ")"),
+        ];
+        if (!nextEnabled) stmts.push(q("DELETE FROM sessions WHERE user_id=?", target.id));
+        await db.batch(stmts);
+        return response({ ok: true });
+      }
+      if (action === "reset") {
+        const target = await first("SELECT * FROM users WHERE id=?", String(body.id || ""));
+        check(target, "User not found", 404);
+        const password = body.password;
+        check(
+          typeof password === "string" && password.length >= 6 && password.length <= 128,
+          "New password must be at least 6 characters",
+        );
+        await db.batch([
+          q(
+            "UPDATE users SET password_hash=?, must_change=1, generation=? WHERE id=?",
+            await hashPassword(env, password),
+            crypto.randomUUID(),
+            target.id,
+          ),
+          q("DELETE FROM sessions WHERE user_id=?", target.id),
+          log(actor, "Reset password for " + target.name + " (" + target.email + ")"),
+        ]);
+        return response({ ok: true });
+      }
+      check(false, "Unknown action");
     }
     const version = (
       await first("SELECT coalesce(max(seq),0) AS n FROM journal")
@@ -294,6 +538,15 @@ export async function api(req, env, identity) {
       );
       return response({
         role,
+        user: authUser
+          ? {
+              id: authUser.id,
+              name: authUser.name,
+              email: authUser.email,
+              role: authUser.role,
+              must_change: !!authUser.must_change,
+            }
+          : null,
         version,
         rows,
         removed,
@@ -303,6 +556,89 @@ export async function api(req, env, identity) {
         archiveBatch: env.archiveBatch,
         remaining: session.expiry - now,
       });
+    }
+    if (path === "students" && !post) {
+      const p = Math.max(1, Number(url.searchParams.get("page") || 1));
+      const limit = Math.min(100, Math.max(10, Number(url.searchParams.get("limit") || 50)));
+      const offset = (p - 1) * limit;
+      const course = url.searchParams.get("course") || "";
+      const batch = url.searchParams.get("batch") || "";
+      const yr = url.searchParams.get("yr") || "";
+      const qStr = (url.searchParams.get("q") || "").trim().toLowerCase();
+      const where = [
+        "json_extract(data,'$.kind')='student'",
+        "coalesce(json_extract(data,'$.void'),0)=0",
+      ];
+      const args = [];
+      if (course) {
+        where.push("json_extract(data,'$.course')=?");
+        args.push(course);
+      }
+      if (batch) {
+        where.push("json_extract(data,'$.batch')=?");
+        args.push(batch);
+      }
+      if (yr) {
+        where.push("json_extract(data,'$.year')=?");
+        args.push(yr);
+      }
+      if (qStr) {
+        where.push(
+          "(lower(coalesce(json_extract(data,'$.name'),'')) LIKE ? OR lower(coalesce(json_extract(data,'$.roll'),'')) LIKE ? OR lower(coalesce(json_extract(data,'$.father'),'')) LIKE ? OR lower(coalesce(json_extract(data,'$.phone'),'')) LIKE ?)",
+        );
+        const like = "%" + qStr + "%";
+        args.push(like, like, like, like);
+      }
+      const clause = where.join(" AND ");
+      const countRow = await first(
+        "SELECT count(*) AS total FROM records WHERE " + clause,
+        ...args,
+      );
+      const total = countRow?.total || 0;
+      const students = (
+        await all(
+          "SELECT data FROM records WHERE " +
+            clause +
+            " ORDER BY lower(coalesce(json_extract(data,'$.name'),'')) ASC LIMIT ? OFFSET ?",
+          ...args,
+          limit,
+          offset,
+        )
+      ).map(parse);
+      return response({
+        students,
+        total,
+        page: p,
+        limit,
+        pages: Math.max(1, Math.ceil(total / limit)),
+      });
+    }
+    if (path === "delete-student" && post) {
+      check(admin && !env.archiveBatch, "Admin access required", 403);
+      const sid = String(body.id || "");
+      const student = parse(await first("SELECT data FROM records WHERE id=?", sid));
+      check(student && student.kind === "student", "Student not found", 404);
+      const related = (
+        await all(
+          "SELECT id FROM records WHERE id=? OR json_extract(data,'$.student')=?",
+          sid,
+          sid,
+        )
+      ).map((r) => r.id);
+      const billPlaceholders = related.map(() => "?").join(",");
+      const paymentIds = (
+        await all(
+          `SELECT id FROM records WHERE json_extract(data,'$.kind')='payment' AND json_extract(data,'$.bill') IN (${billPlaceholders})`,
+          ...related,
+        )
+      ).map((r) => r.id);
+      const allIds = [...new Set([...related, ...paymentIds])];
+      const delPlaceholders = allIds.map(() => "?").join(",");
+      await db.batch([
+        q(`DELETE FROM records WHERE id IN (${delPlaceholders})`, ...allIds),
+        log(actor, "Permanently deleted student · " + student.name + " (" + student.roll + ")"),
+      ]);
+      return response({ ok: true, deleted: allIds });
     }
     if (path === "audit" && !post) {
       check(admin, "Admin access required", 403);
@@ -368,11 +704,13 @@ export async function api(req, env, identity) {
         )
       ).map(parse);
     } else rows = await read(0);
-    check(
-      roleInfo(rows, role).generation === session.generation,
-      "Session revoked",
-      401,
-    );
+    if (!session.user_id) {
+      check(
+        roleInfo(rows, role).generation === session.generation,
+        "Session revoked",
+        401,
+      );
+    }
     const entries = changes(rows, role, body, at);
     const { x, prior } = entries[0];
     const statements = [];
@@ -413,7 +751,7 @@ export async function api(req, env, identity) {
           "SELECT value->>'$.nonce',?,?,value->>'$.action',value->>'$.reason',value->>'$.item',value->>'$.prior',value->>'$.current' FROM json_each(?) " +
           "WHERE (SELECT coalesce(max(seq),0) FROM journal)=? AND NOT EXISTS (SELECT 1 FROM journal WHERE nonce=?) ORDER BY key RETURNING seq",
         at,
-        role,
+        actor,
         JSON.stringify(payload),
         version,
         body.nonce,

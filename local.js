@@ -26,7 +26,28 @@ const env = {
   ADMIN_PIN: pin(),
   ACCOUNTANT_PIN: pin(),
 };
-env.DB.raw.exec("DELETE FROM sessions; DELETE FROM throttle;");
+env.DB.raw.exec(`
+  DELETE FROM sessions;
+  DELETE FROM throttle;
+  CREATE TABLE IF NOT EXISTS users(
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL CHECK(role IN ('admin','accountant')),
+    password_hash TEXT NOT NULL,
+    must_change INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    generation TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS records_kind ON records(json_extract(data,'$.kind'));
+  CREATE INDEX IF NOT EXISTS records_student ON records(json_extract(data,'$.student'));
+  CREATE INDEX IF NOT EXISTS records_void ON records(json_extract(data,'$.void'));
+  CREATE INDEX IF NOT EXISTS records_course ON records(json_extract(data,'$.course'));
+`);
+try {
+  env.DB.raw.exec("ALTER TABLE sessions ADD COLUMN user_id TEXT;");
+} catch {}
 if (
   env.DB.raw
     .prepare(

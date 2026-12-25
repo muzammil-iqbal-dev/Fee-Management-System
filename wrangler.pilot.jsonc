@@ -16,7 +16,7 @@
       "database_name": "jinnah-fees-pilot",
       "database_id": "b6d870f3-1ea3-40e5-9c09-ee51a1d8bdc5"
     }
-  ],
-  "triggers": { "crons": [] }
+  ]
+  // New pilot has no scheduled mail. Leave schedules unmanaged on this Worker.
 }
 

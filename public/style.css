@@ -2108,6 +2108,12 @@ dialog[open] {
   padding: 5px 0;
   line-height: 1.5;
   color: var(--ink);
+  background: transparent;
+}
+.pinbox input[type="email"] {
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: normal;
 }
 .pinbox input::placeholder {
   color: #b6bcd0;

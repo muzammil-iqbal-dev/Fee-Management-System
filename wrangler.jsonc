@@ -2,9 +2,9 @@
  "name":"jinnah-fees",
  "main":"worker.js",
  "compatibility_date":"2026-01-01",
- "workers_dev":false,
+ "workers_dev":true,
  "preview_urls":false,
  "assets":{"directory":"./public","binding":"ASSETS","run_worker_first":["/api/*"]},
- "d1_databases":[{"binding":"DB","database_name":"jinnah-fees","database_id":"REPLACE_WITH_D1_ID"}],
+ "d1_databases":[{"binding":"DB","database_name":"jinnah-fees-pilot","database_id":"b6d870f3-1ea3-40e5-9c09-ee51a1d8bdc5"}],
  "triggers":{"crons":["0 4 1-3 * *"]}
 }
